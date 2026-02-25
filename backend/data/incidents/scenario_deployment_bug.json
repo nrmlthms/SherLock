@@ -1,0 +1,369 @@
+{
+  "name": "deployment_bug",
+  "description": "Deployment introduced unbounded retry loop causing connection pool exhaustion",
+  "services": {
+    "checkout": {"type": "Python FastAPI", "port": 8001},
+    "payment": {"type": "Go", "port": 8004},
+    "auth": {"type": "Python FastAPI", "port": 8009},
+    "inventory": {"type": "Go", "port": 8005},
+    "frontend": {"type": "Next.js", "port": 3000}
+  },
+  "service_graph": {
+    "nodes": [
+      {"id": "user", "label": "User", "type": "external", "healthy": true},
+      {"id": "frontend", "label": "Frontend", "type": "service", "healthy": true},
+      {"id": "checkout", "label": "Checkout", "type": "service", "healthy": false},
+      {"id": "auth", "label": "Auth Service", "type": "service", "healthy": true},
+      {"id": "payment", "label": "Payment", "type": "service", "healthy": false},
+      {"id": "inventory", "label": "Inventory", "type": "service", "healthy": true},
+      {"id": "postgres_main", "label": "PostgreSQL", "type": "database", "healthy": false},
+      {"id": "redis", "label": "Redis", "type": "database", "healthy": true},
+      {"id": "stripe_api", "label": "Stripe API", "type": "external", "healthy": true}
+    ],
+    "edges": [
+      {"source": "user", "target": "frontend"},
+      {"source": "frontend", "target": "checkout"},
+      {"source": "frontend", "target": "auth"},
+      {"source": "checkout", "target": "payment", "latency": "high"},
+      {"source": "checkout", "target": "inventory"},
+      {"source": "checkout", "target": "postgres_main", "latency": "high"},
+      {"source": "payment", "target": "stripe_api"},
+      {"source": "auth", "target": "redis"},
+      {"source": "auth", "target": "postgres_main"},
+      {"source": "inventory", "target": "postgres_main"}
+    ]
+  },
+  "deployments": [
+    {
+      "id": "dep_001",
+      "service": "checkout",
+      "version": "v2026.02.12-10-00",
+      "timestamp": "2026-02-13T10:00:00Z",
+      "author": "alice@example.com",
+      "summary": "Add telemetry for payment processing",
+      "status": "success"
+    },
+    {
+      "id": "dep_002",
+      "service": "checkout",
+      "version": "v2026.02.13-14-00",
+      "timestamp": "2026-02-13T14:02:00Z",
+      "author": "bob@example.com",
+      "summary": "Add retry logic for transient payment API failures",
+      "status": "success"
+    },
+    {
+      "id": "dep_005",
+      "service": "auth",
+      "version": "v2026.02.13-11-30",
+      "timestamp": "2026-02-13T11:30:00Z",
+      "author": "diana@example.com",
+      "summary": "Migrate session store from JWT to Redis-backed sessions",
+      "status": "success"
+    },
+    {
+      "id": "dep_006",
+      "service": "inventory",
+      "version": "v2026.02.12-16-00",
+      "timestamp": "2026-02-12T16:00:00Z",
+      "author": "charlie@example.com",
+      "summary": "Add batch reservation endpoint for bulk orders",
+      "status": "success"
+    }
+  ],
+  "deployment_diffs": {
+    "dep_002": {
+      "files_changed": 2,
+      "additions": 15,
+      "deletions": 3,
+      "diff": "diff --git a/checkout/payment_client.py b/checkout/payment_client.py\nindex 1234567..abcdefg 100644\n--- a/checkout/payment_client.py\n+++ b/checkout/payment_client.py\n@@ -45,8 +45,20 @@ class PaymentClient:\n         payload = self._build_payment_payload(order)\n         \n-        response = self.session.post(\n-            f\"{self.base_url}/charge\",\n-            json=payload,\n-            timeout=5.0\n-        )\n+        # Add retry logic for transient failures\n+        while True:\n+            try:\n+                response = self.session.post(\n+                    f\"{self.base_url}/charge\",\n+                    json=payload\n+                )\n+                if response.status_code == 200:\n+                    break\n+            except Exception as e:\n+                logger.warning(f\"Payment API call failed: {e}\")\n+                # Retry immediately\n+                continue\n+        \n         return response.json()"
+    },
+    "dep_005": {
+      "files_changed": 3,
+      "additions": 42,
+      "deletions": 18,
+      "diff": "diff --git a/auth/session_store.py b/auth/session_store.py\nindex aaa1111..bbb2222 100644\n--- a/auth/session_store.py\n+++ b/auth/session_store.py\n@@ -10,12 +10,22 @@ class SessionStore:\n-    def __init__(self):\n-        self.secret_key = settings.JWT_SECRET\n-    \n-    def create_session(self, user_id):\n-        token = jwt.encode({'user_id': user_id, 'exp': time.time() + 3600}, self.secret_key)\n-        return token\n-    \n-    def validate_session(self, token):\n-        return jwt.decode(token, self.secret_key)\n+    def __init__(self):\n+        self.redis = Redis(host=settings.REDIS_HOST, port=6379, db=1)\n+        self.session_ttl = 3600\n+    \n+    def create_session(self, user_id):\n+        session_id = str(uuid4())\n+        self.redis.setex(\n+            f'session:{session_id}',\n+            self.session_ttl,\n+            json.dumps({'user_id': user_id, 'created_at': time.time()})\n+        )\n+        return session_id\n+    \n+    def validate_session(self, session_id):\n+        data = self.redis.get(f'session:{session_id}')\n+        if not data:\n+            raise SessionExpiredError()\n+        return json.loads(data)"
+    }
+  },
+  "logs": {
+    "checkout": {
+      "before_incident": [
+        {"timestamp": "2026-02-13T13:55:12Z", "level": "INFO", "message": "Payment processed successfully for ord_98234 in 285ms", "order_id": "ord_98234", "trace_id": "tr_010"},
+        {"timestamp": "2026-02-13T13:56:03Z", "level": "INFO", "message": "Payment processed successfully for ord_98235 in 302ms", "order_id": "ord_98235", "trace_id": "tr_011"},
+        {"timestamp": "2026-02-13T13:58:22Z", "level": "INFO", "message": "Payment processed successfully for ord_98236 in 278ms", "order_id": "ord_98236", "trace_id": "tr_012"},
+        {"timestamp": "2026-02-13T14:00:15Z", "level": "INFO", "message": "Deployment dep_002 activated - retry logic for payment API", "component": "deploy-manager"}
+      ],
+      "during_incident": [
+        {"timestamp": "2026-02-13T14:04:32Z", "level": "WARNING", "message": "Payment API call failed: HTTPConnectionPool(host='payment-svc', port=8004): Read timed out.", "order_id": "ord_98240", "trace_id": "tr_020"},
+        {"timestamp": "2026-02-13T14:04:33Z", "level": "WARNING", "message": "Payment API call failed: HTTPConnectionPool(host='payment-svc', port=8004): Read timed out.", "order_id": "ord_98240"},
+        {"timestamp": "2026-02-13T14:04:34Z", "level": "WARNING", "message": "Payment API call failed: HTTPConnectionPool(host='payment-svc', port=8004): Read timed out.", "order_id": "ord_98240"},
+        {"timestamp": "2026-02-13T14:04:35Z", "level": "WARNING", "message": "Payment API call failed: Connection refused", "order_id": "ord_98240"},
+        {"timestamp": "2026-02-13T14:04:45Z", "level": "ERROR", "message": "Database connection pool exhausted: 100/100 connections in use, 47 requests waiting", "component": "db-pool"},
+        {"timestamp": "2026-02-13T14:05:01Z", "level": "ERROR", "message": "500 Internal Server Error: Failed to acquire database connection within 5s", "endpoint": "/api/checkout", "trace_id": "tr_021"},
+        {"timestamp": "2026-02-13T14:05:12Z", "level": "WARNING", "message": "Payment API call failed: HTTPConnectionPool read timed out", "order_id": "ord_98241", "trace_id": "tr_022"},
+        {"timestamp": "2026-02-13T14:05:28Z", "level": "ERROR", "message": "Thread pool saturated: 64/64 workers busy, request queue depth: 128", "component": "threadpool"},
+        {"timestamp": "2026-02-13T14:05:45Z", "level": "ERROR", "message": "500 Internal Server Error: Failed to acquire database connection within 5s", "endpoint": "/api/checkout", "trace_id": "tr_023"},
+        {"timestamp": "2026-02-13T14:06:01Z", "level": "ERROR", "message": "Database connection pool exhausted: 100/100 connections in use, 92 requests waiting", "component": "db-pool"},
+        {"timestamp": "2026-02-13T14:06:23Z", "level": "ERROR", "message": "OOM warning: RSS 2.1GB / limit 2.5GB — connection objects accumulating", "component": "memory-monitor"},
+        {"timestamp": "2026-02-13T14:07:10Z", "level": "WARNING", "message": "Payment API call failed: HTTPConnectionPool read timed out", "order_id": "ord_98242"},
+        {"timestamp": "2026-02-13T14:07:35Z", "level": "ERROR", "message": "Health check failed: unable to acquire DB connection", "component": "healthcheck"}
+      ]
+    },
+    "payment": {
+      "before_incident": [
+        {"timestamp": "2026-02-13T13:55:13Z", "level": "INFO", "message": "Charge completed: $142.50 for ord_98234 via stripe in 172ms", "trace_id": "tr_010"},
+        {"timestamp": "2026-02-13T13:56:04Z", "level": "INFO", "message": "Charge completed: $89.00 for ord_98235 via stripe in 165ms", "trace_id": "tr_011"}
+      ],
+      "during_incident": [
+        {"timestamp": "2026-02-13T14:04:32Z", "level": "INFO", "message": "Charge completed: $234.00 for ord_98240 via stripe in 178ms", "trace_id": "tr_020"},
+        {"timestamp": "2026-02-13T14:05:12Z", "level": "INFO", "message": "Charge completed: $67.50 for ord_98241 via stripe in 182ms", "trace_id": "tr_022"},
+        {"timestamp": "2026-02-13T14:05:58Z", "level": "WARNING", "message": "Inbound connection surge: 85 active connections (baseline: 12)", "component": "conn-monitor"},
+        {"timestamp": "2026-02-13T14:06:15Z", "level": "WARNING", "message": "Inbound connection surge: 142 active connections — approaching limit", "component": "conn-monitor"},
+        {"timestamp": "2026-02-13T14:06:40Z", "level": "ERROR", "message": "Connection limit reached: 200/200 — rejecting new connections", "component": "conn-monitor"},
+        {"timestamp": "2026-02-13T14:07:10Z", "level": "ERROR", "message": "Connection limit reached, returning 503 to caller", "component": "conn-monitor"}
+      ]
+    },
+    "auth": {
+      "before_incident": [
+        {"timestamp": "2026-02-13T13:55:10Z", "level": "INFO", "message": "Session validated for usr_4421 in 3ms (redis)", "trace_id": "tr_010"}
+      ],
+      "during_incident": [
+        {"timestamp": "2026-02-13T14:04:30Z", "level": "INFO", "message": "Session validated for usr_4425 in 4ms (redis)", "trace_id": "tr_020"},
+        {"timestamp": "2026-02-13T14:05:45Z", "level": "WARNING", "message": "Session validation slow: 45ms for usr_4426 — PostgreSQL fallback triggered", "trace_id": "tr_023"},
+        {"timestamp": "2026-02-13T14:06:10Z", "level": "ERROR", "message": "Session validation failed: PostgreSQL connection timeout — pool exhausted", "trace_id": "tr_024"},
+        {"timestamp": "2026-02-13T14:06:35Z", "level": "ERROR", "message": "Session validation failed: PostgreSQL connection timeout — pool exhausted", "trace_id": "tr_025"},
+        {"timestamp": "2026-02-13T14:07:00Z", "level": "WARNING", "message": "Falling back to JWT validation for usr_4428 — both Redis and PostgreSQL degraded", "trace_id": "tr_026"}
+      ]
+    }
+  },
+  "traces": {
+    "tr_010": {
+      "trace_id": "tr_010",
+      "total_duration_ms": 295,
+      "spans": [
+        {"service": "frontend", "operation": "GET /checkout", "duration_ms": 295},
+        {"service": "auth", "operation": "validate_session", "duration_ms": 3, "parent": "frontend", "attributes": {"method": "redis"}},
+        {"service": "checkout", "operation": "process_checkout", "duration_ms": 285, "parent": "frontend"},
+        {"service": "payment", "operation": "charge", "duration_ms": 172, "parent": "checkout", "attributes": {"provider": "stripe", "amount": "$142.50"}},
+        {"service": "inventory", "operation": "reserve_items", "duration_ms": 14, "parent": "checkout"},
+        {"service": "checkout", "operation": "db_write_order", "duration_ms": 8, "parent": "checkout"}
+      ]
+    },
+    "tr_011": {
+      "trace_id": "tr_011",
+      "total_duration_ms": 312,
+      "spans": [
+        {"service": "frontend", "operation": "GET /checkout", "duration_ms": 312},
+        {"service": "auth", "operation": "validate_session", "duration_ms": 2, "parent": "frontend", "attributes": {"method": "redis"}},
+        {"service": "checkout", "operation": "process_checkout", "duration_ms": 302, "parent": "frontend"},
+        {"service": "payment", "operation": "charge", "duration_ms": 165, "parent": "checkout", "attributes": {"provider": "stripe", "amount": "$89.00"}},
+        {"service": "inventory", "operation": "reserve_items", "duration_ms": 12, "parent": "checkout"},
+        {"service": "checkout", "operation": "db_write_order", "duration_ms": 6, "parent": "checkout"}
+      ]
+    },
+    "tr_020": {
+      "trace_id": "tr_020",
+      "total_duration_ms": 8200,
+      "spans": [
+        {"service": "frontend", "operation": "GET /checkout", "duration_ms": 8200, "error": true, "attributes": {"http_status": 504}},
+        {"service": "auth", "operation": "validate_session", "duration_ms": 4, "parent": "frontend", "attributes": {"method": "redis"}},
+        {"service": "checkout", "operation": "process_checkout", "duration_ms": 8180, "parent": "frontend", "error": true},
+        {"service": "payment", "operation": "charge", "duration_ms": 178, "parent": "checkout", "attributes": {"provider": "stripe", "status": "success", "amount": "$234.00"}},
+        {"service": "checkout", "operation": "payment_retry_loop", "duration_ms": 7800, "parent": "checkout", "error": true, "attributes": {"retries": "unbounded", "error_type": "ReadTimeoutError", "note": "retry attempts not reaching payment - connection refused"}},
+        {"service": "inventory", "operation": "reserve_items", "duration_ms": 15, "parent": "checkout"},
+        {"service": "checkout", "operation": "db_write_order", "duration_ms": 4500, "parent": "checkout", "error": true, "attributes": {"error": "connection_pool_exhausted", "wait_time_ms": 4480}}
+      ]
+    },
+    "tr_021": {
+      "trace_id": "tr_021",
+      "total_duration_ms": 5200,
+      "spans": [
+        {"service": "frontend", "operation": "GET /checkout", "duration_ms": 5200, "error": true, "attributes": {"http_status": 500}},
+        {"service": "auth", "operation": "validate_session", "duration_ms": 3, "parent": "frontend", "attributes": {"method": "redis"}},
+        {"service": "checkout", "operation": "process_checkout", "duration_ms": 5180, "parent": "frontend", "error": true},
+        {"service": "checkout", "operation": "db_write_order", "duration_ms": 5150, "parent": "checkout", "error": true, "attributes": {"error": "connection_pool_timeout", "pool_size": "100/100"}}
+      ]
+    },
+    "tr_022": {
+      "trace_id": "tr_022",
+      "total_duration_ms": 9150,
+      "spans": [
+        {"service": "frontend", "operation": "GET /checkout", "duration_ms": 9150, "error": true},
+        {"service": "auth", "operation": "validate_session", "duration_ms": 5, "parent": "frontend"},
+        {"service": "checkout", "operation": "process_checkout", "duration_ms": 9120, "parent": "frontend", "error": true},
+        {"service": "payment", "operation": "charge", "duration_ms": 182, "parent": "checkout", "attributes": {"provider": "stripe", "status": "success"}},
+        {"service": "checkout", "operation": "payment_retry_loop", "duration_ms": 8600, "parent": "checkout", "error": true, "attributes": {"retries": "unbounded", "connections_leaked": 12}},
+        {"service": "checkout", "operation": "db_write_order", "duration_ms": 5000, "parent": "checkout", "error": true, "attributes": {"error": "connection_pool_exhausted"}}
+      ]
+    },
+    "tr_023": {
+      "trace_id": "tr_023",
+      "total_duration_ms": 5400,
+      "spans": [
+        {"service": "frontend", "operation": "GET /checkout", "duration_ms": 5400, "error": true, "attributes": {"http_status": 500}},
+        {"service": "auth", "operation": "validate_session", "duration_ms": 45, "parent": "frontend", "attributes": {"method": "postgres_fallback", "redis_status": "degraded"}},
+        {"service": "checkout", "operation": "process_checkout", "duration_ms": 5340, "parent": "frontend", "error": true},
+        {"service": "checkout", "operation": "db_write_order", "duration_ms": 5300, "parent": "checkout", "error": true, "attributes": {"error": "connection_pool_timeout"}}
+      ]
+    },
+    "tr_024": {
+      "trace_id": "tr_024",
+      "total_duration_ms": 3800,
+      "spans": [
+        {"service": "frontend", "operation": "GET /checkout", "duration_ms": 3800, "error": true},
+        {"service": "auth", "operation": "validate_session", "duration_ms": 3200, "parent": "frontend", "error": true, "attributes": {"method": "postgres_fallback", "error": "connection_timeout"}},
+        {"service": "checkout", "operation": "process_checkout", "duration_ms": 0, "parent": "frontend", "attributes": {"status": "not_reached_auth_failed"}}
+      ]
+    }
+  },
+  "metrics": {
+    "frontend": {
+      "latency_p95": [
+        {"timestamp": "2026-02-13T13:30:00Z", "value": 290},
+        {"timestamp": "2026-02-13T13:35:00Z", "value": 285},
+        {"timestamp": "2026-02-13T13:40:00Z", "value": 298},
+        {"timestamp": "2026-02-13T13:45:00Z", "value": 282},
+        {"timestamp": "2026-02-13T13:50:00Z", "value": 295},
+        {"timestamp": "2026-02-13T13:55:00Z", "value": 302},
+        {"timestamp": "2026-02-13T14:00:00Z", "value": 310},
+        {"timestamp": "2026-02-13T14:05:00Z", "value": 8200},
+        {"timestamp": "2026-02-13T14:10:00Z", "value": 9150},
+        {"timestamp": "2026-02-13T14:15:00Z", "value": 8890},
+        {"timestamp": "2026-02-13T14:20:00Z", "value": 9020},
+        {"timestamp": "2026-02-13T14:25:00Z", "value": 9250},
+        {"timestamp": "2026-02-13T14:30:00Z", "value": 9500}
+      ],
+      "error_rate": [
+        {"timestamp": "2026-02-13T13:30:00Z", "value": 0.15},
+        {"timestamp": "2026-02-13T13:35:00Z", "value": 0.12},
+        {"timestamp": "2026-02-13T13:40:00Z", "value": 0.18},
+        {"timestamp": "2026-02-13T13:45:00Z", "value": 0.10},
+        {"timestamp": "2026-02-13T13:50:00Z", "value": 0.20},
+        {"timestamp": "2026-02-13T13:55:00Z", "value": 0.14},
+        {"timestamp": "2026-02-13T14:00:00Z", "value": 0.22},
+        {"timestamp": "2026-02-13T14:05:00Z", "value": 24.5},
+        {"timestamp": "2026-02-13T14:10:00Z", "value": 32.1},
+        {"timestamp": "2026-02-13T14:15:00Z", "value": 28.7},
+        {"timestamp": "2026-02-13T14:20:00Z", "value": 31.2},
+        {"timestamp": "2026-02-13T14:25:00Z", "value": 35.8},
+        {"timestamp": "2026-02-13T14:30:00Z", "value": 38.2}
+      ]
+    },
+    "checkout": {
+      "error_rate": [
+        {"timestamp": "2026-02-13T13:30:00Z", "value": 0.10},
+        {"timestamp": "2026-02-13T13:35:00Z", "value": 0.08},
+        {"timestamp": "2026-02-13T13:40:00Z", "value": 0.12},
+        {"timestamp": "2026-02-13T13:45:00Z", "value": 0.09},
+        {"timestamp": "2026-02-13T13:50:00Z", "value": 0.15},
+        {"timestamp": "2026-02-13T13:55:00Z", "value": 0.10},
+        {"timestamp": "2026-02-13T14:00:00Z", "value": 0.15},
+        {"timestamp": "2026-02-13T14:05:00Z", "value": 28.5},
+        {"timestamp": "2026-02-13T14:10:00Z", "value": 38.2},
+        {"timestamp": "2026-02-13T14:15:00Z", "value": 35.1},
+        {"timestamp": "2026-02-13T14:20:00Z", "value": 42.5},
+        {"timestamp": "2026-02-13T14:25:00Z", "value": 48.2},
+        {"timestamp": "2026-02-13T14:30:00Z", "value": 52.1}
+      ],
+      "latency_p95": [
+        {"timestamp": "2026-02-13T13:30:00Z", "value": 280},
+        {"timestamp": "2026-02-13T13:35:00Z", "value": 275},
+        {"timestamp": "2026-02-13T13:40:00Z", "value": 288},
+        {"timestamp": "2026-02-13T13:45:00Z", "value": 272},
+        {"timestamp": "2026-02-13T13:50:00Z", "value": 285},
+        {"timestamp": "2026-02-13T13:55:00Z", "value": 302},
+        {"timestamp": "2026-02-13T14:00:00Z", "value": 295},
+        {"timestamp": "2026-02-13T14:05:00Z", "value": 8200},
+        {"timestamp": "2026-02-13T14:10:00Z", "value": 9150},
+        {"timestamp": "2026-02-13T14:15:00Z", "value": 8890},
+        {"timestamp": "2026-02-13T14:20:00Z", "value": 9020},
+        {"timestamp": "2026-02-13T14:25:00Z", "value": 9250},
+        {"timestamp": "2026-02-13T14:30:00Z", "value": 9500}
+      ],
+      "request_rate": [
+        {"timestamp": "2026-02-13T13:30:00Z", "value": 445},
+        {"timestamp": "2026-02-13T13:35:00Z", "value": 452},
+        {"timestamp": "2026-02-13T13:40:00Z", "value": 460},
+        {"timestamp": "2026-02-13T13:45:00Z", "value": 448},
+        {"timestamp": "2026-02-13T13:50:00Z", "value": 455},
+        {"timestamp": "2026-02-13T13:55:00Z", "value": 480},
+        {"timestamp": "2026-02-13T14:00:00Z", "value": 465},
+        {"timestamp": "2026-02-13T14:05:00Z", "value": 490},
+        {"timestamp": "2026-02-13T14:10:00Z", "value": 320},
+        {"timestamp": "2026-02-13T14:15:00Z", "value": 280},
+        {"timestamp": "2026-02-13T14:20:00Z", "value": 260},
+        {"timestamp": "2026-02-13T14:25:00Z", "value": 240},
+        {"timestamp": "2026-02-13T14:30:00Z", "value": 220}
+      ],
+      "db_connections": [
+        {"timestamp": "2026-02-13T13:30:00Z", "value": 42},
+        {"timestamp": "2026-02-13T13:35:00Z", "value": 44},
+        {"timestamp": "2026-02-13T13:40:00Z", "value": 43},
+        {"timestamp": "2026-02-13T13:45:00Z", "value": 45},
+        {"timestamp": "2026-02-13T13:50:00Z", "value": 45},
+        {"timestamp": "2026-02-13T13:55:00Z", "value": 48},
+        {"timestamp": "2026-02-13T14:00:00Z", "value": 52},
+        {"timestamp": "2026-02-13T14:05:00Z", "value": 98},
+        {"timestamp": "2026-02-13T14:10:00Z", "value": 100},
+        {"timestamp": "2026-02-13T14:15:00Z", "value": 100},
+        {"timestamp": "2026-02-13T14:20:00Z", "value": 100},
+        {"timestamp": "2026-02-13T14:25:00Z", "value": 100},
+        {"timestamp": "2026-02-13T14:30:00Z", "value": 100}
+      ]
+    },
+    "payment": {
+      "latency_p95": [
+        {"timestamp": "2026-02-13T13:30:00Z", "value": 168},
+        {"timestamp": "2026-02-13T13:40:00Z", "value": 175},
+        {"timestamp": "2026-02-13T13:50:00Z", "value": 172},
+        {"timestamp": "2026-02-13T14:00:00Z", "value": 180},
+        {"timestamp": "2026-02-13T14:05:00Z", "value": 185},
+        {"timestamp": "2026-02-13T14:10:00Z", "value": 192},
+        {"timestamp": "2026-02-13T14:15:00Z", "value": 188},
+        {"timestamp": "2026-02-13T14:20:00Z", "value": 195},
+        {"timestamp": "2026-02-13T14:25:00Z", "value": 198},
+        {"timestamp": "2026-02-13T14:30:00Z", "value": 202}
+      ],
+      "error_rate": [
+        {"timestamp": "2026-02-13T13:30:00Z", "value": 0.02},
+        {"timestamp": "2026-02-13T13:50:00Z", "value": 0.04},
+        {"timestamp": "2026-02-13T14:00:00Z", "value": 0.05},
+        {"timestamp": "2026-02-13T14:05:00Z", "value": 0.08},
+        {"timestamp": "2026-02-13T14:10:00Z", "value": 0.12},
+        {"timestamp": "2026-02-13T14:15:00Z", "value": 0.15},
+        {"timestamp": "2026-02-13T14:20:00Z", "value": 0.18},
+        {"timestamp": "2026-02-13T14:30:00Z", "value": 0.22}
+      ]
+    },
+    "auth": {
+      "latency_p95": [
+        {"timestamp": "2026-02-13T13:30:00Z", "value": 4},
+        {"timestamp": "2026-02-13T13:40:00Z", "value": 3},
+        {"timestamp": "2026-02-13T13:50:00Z", "value": 5},
+        {"timestamp": "2026-02-13T14:00:00Z", "value": 4},
+        {"timestamp": "2026-02-13T14:05:00Z", "value": 45},
+        {"timestamp": "2026-02-13T14:10:00Z", "value": 320},
+        {"timestamp": "2026-02-13T14:15:00Z", "value": 2800},
+        {"timestamp": "2026-02-13T14:20:00Z", "value": 3200},
+        {"timestamp": "2026-02-13T14:25:00Z", "value": 3500},
+        {"timestamp": "2026-02-13T14:30:00Z", "value": 3800}
+      ],
+      "error_rate": [
+        {"timestamp": "2026-02-13T13:30:00Z", "value": 0.00},
+        {"timestamp": "2026-02-13T14:00:00Z", "value": 0.02},
+        {"timestamp": "2026-02-13T14:05:00Z", "value": 0.50},
+        {"timestamp": "2026-02-13T14:10:00Z", "value": 8.5},
+        {"timestamp": "2026-02-13T14:15:00Z", "value": 15.2},
+        {"timestamp": "2026-02-13T14:20:00Z", "value": 22.8},
+        {"timestamp": "2026-02-13T14:25:00Z", "value": 28.5},
+        {"timestamp": "2026-02-13T14:30:00Z", "value": 32.0}
+      ]
+    }
+  },
+  "runbook_matches": {
+    "checkout_timeouts": "checkout_service",
+    "payment_errors": "payment_service",
+    "database_pool": "checkout_service",
+    "auth_failures": "auth_service"
+  }
+}

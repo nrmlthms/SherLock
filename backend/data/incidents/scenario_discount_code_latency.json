@@ -1,0 +1,874 @@
+{
+  "name": "discount_code_latency",
+  "description": "Periodic latency spikes every ~4 hours caused by promotional discount codes triggering excessive database queries in the discount calculation service",
+  "services": {
+    "frontend": {"type": "Next.js", "port": 3000},
+    "checkout": {"type": "Python FastAPI", "port": 8001},
+    "cart": {"type": "Python FastAPI", "port": 8002},
+    "discount_calculation": {"type": "Python FastAPI", "port": 8003},
+    "payment": {"type": "Go", "port": 8004},
+    "inventory": {"type": "Go", "port": 8005},
+    "shipping": {"type": "Node.js", "port": 8006},
+    "recommendation": {"type": "Python FastAPI", "port": 8007},
+    "notification": {"type": "Python", "port": 8008}
+  },
+  "service_graph": {
+    "nodes": [
+      {"id": "user", "label": "User", "type": "external", "healthy": true},
+      {"id": "frontend", "label": "Frontend", "type": "service", "healthy": true},
+      {"id": "checkout", "label": "Checkout", "type": "service", "healthy": false},
+      {"id": "cart", "label": "Cart Service", "type": "service", "healthy": true},
+      {"id": "discount_calculation", "label": "Discount Calc", "type": "service", "healthy": true},
+      {"id": "payment", "label": "Payment", "type": "service", "healthy": false},
+      {"id": "inventory", "label": "Inventory", "type": "service", "healthy": true},
+      {"id": "shipping", "label": "Shipping", "type": "service", "healthy": true},
+      {"id": "recommendation", "label": "Recommendations", "type": "service", "healthy": true},
+      {"id": "notification", "label": "Notification", "type": "service", "healthy": true},
+      {"id": "postgres_main", "label": "PostgreSQL (Main)", "type": "database", "healthy": true},
+      {"id": "postgres_promo", "label": "PostgreSQL (Promo)", "type": "database", "healthy": true},
+      {"id": "redis", "label": "Redis", "type": "database", "healthy": true},
+      {"id": "stripe_api", "label": "Stripe API", "type": "external", "healthy": true}
+    ],
+    "edges": [
+      {"source": "user", "target": "frontend"},
+      {"source": "frontend", "target": "checkout"},
+      {"source": "checkout", "target": "cart"},
+      {"source": "checkout", "target": "discount_calculation"},
+      {"source": "checkout", "target": "payment", "latency": "high"},
+      {"source": "checkout", "target": "inventory"},
+      {"source": "checkout", "target": "shipping"},
+      {"source": "frontend", "target": "recommendation"},
+      {"source": "checkout", "target": "notification"},
+      {"source": "cart", "target": "redis"},
+      {"source": "cart", "target": "postgres_main"},
+      {"source": "discount_calculation", "target": "postgres_promo"},
+      {"source": "discount_calculation", "target": "redis"},
+      {"source": "payment", "target": "stripe_api", "latency": "high"},
+      {"source": "inventory", "target": "postgres_main"},
+      {"source": "shipping", "target": "postgres_main"},
+      {"source": "recommendation", "target": "redis"},
+      {"source": "recommendation", "target": "postgres_main"},
+      {"source": "notification", "target": "redis"}
+    ]
+  },
+  "deployments": [
+    {
+      "id": "dep_010",
+      "service": "discount_calculation",
+      "version": "v2026.01.28-11-00",
+      "timestamp": "2026-01-28T11:00:00Z",
+      "author": "sarah@example.com",
+      "summary": "Add support for promotional discount codes with per-product eligibility checks",
+      "status": "success"
+    },
+    {
+      "id": "dep_011",
+      "service": "frontend",
+      "version": "v2026.02.10-09-00",
+      "timestamp": "2026-02-10T09:00:00Z",
+      "author": "mike@example.com",
+      "summary": "Update checkout UI layout and button styling",
+      "status": "success"
+    },
+    {
+      "id": "dep_012",
+      "service": "checkout",
+      "version": "v2026.02.12-14-00",
+      "timestamp": "2026-02-12T14:00:00Z",
+      "author": "alice@example.com",
+      "summary": "Add logging for checkout flow timing and async order confirmation",
+      "status": "success"
+    },
+    {
+      "id": "dep_013",
+      "service": "recommendation",
+      "version": "v2026.02.13-11-45",
+      "timestamp": "2026-02-13T11:45:00Z",
+      "author": "james@example.com",
+      "summary": "Switch recommendation model to v3 transformer with GPU inference",
+      "status": "success"
+    },
+    {
+      "id": "dep_014",
+      "service": "inventory",
+      "version": "v2026.02.11-16-30",
+      "timestamp": "2026-02-11T16:30:00Z",
+      "author": "charlie@example.com",
+      "summary": "Migrate inventory cache from local LRU to Redis cluster",
+      "status": "success"
+    },
+    {
+      "id": "dep_015",
+      "service": "payment",
+      "version": "v2026.02.12-09-15",
+      "timestamp": "2026-02-12T09:15:00Z",
+      "author": "bob@example.com",
+      "summary": "Upgrade Stripe SDK to v14.2 and add idempotency key support",
+      "status": "success"
+    }
+  ],
+  "deployment_diffs": {
+    "dep_010": {
+      "files_changed": 3,
+      "additions": 45,
+      "deletions": 8,
+      "diff": "diff --git a/discount_calculation/engine.py b/discount_calculation/engine.py\nindex aaa1111..bbb2222 100644\n--- a/discount_calculation/engine.py\n+++ b/discount_calculation/engine.py\n@@ -22,10 +22,35 @@ class DiscountEngine:\n-    def calculate_discount(self, cart_items, discount_code):\n-        \"\"\"Apply flat percentage discount to cart total\"\"\"\n-        discount = self.db.query(\n-            \"SELECT percentage FROM discounts WHERE code = %s\",\n-            (discount_code,)\n-        )\n-        total = sum(item.price for item in cart_items)\n-        return total * (1 - discount.percentage / 100)\n+    def calculate_discount(self, cart_items, discount_code):\n+        \"\"\"Apply discount with per-product eligibility checking\"\"\"\n+        discount = self.db.query(\n+            \"SELECT * FROM discounts WHERE code = %s\",\n+            (discount_code,)\n+        )\n+        if discount.type == 'promotional':\n+            # Check eligibility for each product individually\n+            eligible_items = []\n+            for item in cart_items:\n+                eligibility = self.db.query(\n+                    \"SELECT eligible FROM promo_product_eligibility \"\n+                    \"WHERE promo_id = %s AND product_id = %s\",\n+                    (discount.id, item.product_id)\n+                )\n+                if eligibility and eligibility.eligible:\n+                    eligible_items.append(item)\n+            \n+            eligible_total = sum(item.price for item in eligible_items)\n+            return eligible_total * (1 - discount.percentage / 100)\n+        else:\n+            # Standard discount - apply to all items\n+            total = sum(item.price for item in cart_items)\n+            return total * (1 - discount.percentage / 100)"
+    },
+    "dep_012": {
+      "files_changed": 1,
+      "additions": 12,
+      "deletions": 2,
+      "diff": "diff --git a/checkout/handler.py b/checkout/handler.py\nindex ccc3333..ddd4444 100644\n--- a/checkout/handler.py\n+++ b/checkout/handler.py\n@@ -15,6 +15,16 @@ class CheckoutHandler:\n     async def process_checkout(self, request):\n+        start_time = time.time()\n+        logger.info(f\"Checkout started for order {request.order_id}\")\n+        \n         cart = await self.cart_service.get_cart(request.user_id)\n         discount = await self.discount_service.calculate(cart, request.discount_code)\n         payment = await self.payment_service.charge(request.user_id, cart.total - discount)\n+        \n+        # Send async confirmation\n+        await self.notification_service.send_order_confirmation(\n+            user_id=request.user_id,\n+            order_id=request.order_id\n+        )\n+        \n+        elapsed = time.time() - start_time\n+        logger.info(f\"Checkout completed in {elapsed:.2f}s for order {request.order_id}\")\n         return CheckoutResponse(order_id=request.order_id, status='completed')"
+    },
+    "dep_013": {
+      "files_changed": 4,
+      "additions": 89,
+      "deletions": 34,
+      "diff": "diff --git a/recommendation/model.py b/recommendation/model.py\nindex eee5555..fff6666 100644\n--- a/recommendation/model.py\n+++ b/recommendation/model.py\n@@ -8,15 +8,28 @@ class RecommendationModel:\n-    def __init__(self):\n-        self.model = load_model('collaborative_filter_v2')\n-        self.cache = LRUCache(maxsize=10000)\n+    def __init__(self):\n+        self.model = load_transformer_model('reco_transformer_v3')\n+        self.tokenizer = AutoTokenizer.from_pretrained('reco_transformer_v3')\n+        self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')\n+        self.model.to(self.device)\n+        self.cache = RedisCache(prefix='reco_v3')\n+        self.batch_size = 32\n \n-    def get_recommendations(self, user_id, context):\n-        cache_key = f\"{user_id}:{context.category}\"\n-        if cache_key in self.cache:\n-            return self.cache[cache_key]\n-        result = self.model.predict(user_id, context)\n-        self.cache[cache_key] = result\n-        return result\n+    def get_recommendations(self, user_id, context):\n+        cache_key = f\"v3:{user_id}:{context.category}:{context.session_id}\"\n+        cached = self.cache.get(cache_key)\n+        if cached:\n+            return cached\n+        \n+        # Tokenize user history and context\n+        tokens = self.tokenizer.encode(context.to_sequence())\n+        input_tensor = torch.tensor([tokens]).to(self.device)\n+        \n+        with torch.no_grad():\n+            embeddings = self.model(input_tensor)\n+        \n+        result = self._rank_candidates(embeddings, context.candidates)\n+        self.cache.set(cache_key, result, ttl=300)\n+        return result"
+    },
+    "dep_015": {
+      "files_changed": 2,
+      "additions": 18,
+      "deletions": 12,
+      "diff": "diff --git a/payment/client.go b/payment/client.go\nindex 1234567..abcdefg 100644\n--- a/payment/client.go\n+++ b/payment/client.go\n@@ -15,12 +15,18 @@ func (c *StripeClient) Charge(ctx context.Context, req ChargeRequest) (*ChargeRe\n-    resp, err := c.httpClient.Post(\n-        c.baseURL + \"/v1/charges\",\n-        \"application/json\",\n-        bytes.NewReader(payload),\n-    )\n+    idempotencyKey := fmt.Sprintf(\"%s-%s-%d\", req.OrderID, req.UserID, time.Now().UnixNano())\n+    \n+    httpReq, _ := http.NewRequestWithContext(ctx, \"POST\", c.baseURL+\"/v1/charges\", bytes.NewReader(payload))\n+    httpReq.Header.Set(\"Content-Type\", \"application/json\")\n+    httpReq.Header.Set(\"Idempotency-Key\", idempotencyKey)\n+    httpReq.Header.Set(\"Stripe-Version\", \"2026-01-15\")\n+    \n+    resp, err := c.httpClient.Do(httpReq)\n     if err != nil {\n-        return nil, fmt.Errorf(\"stripe charge failed: %w\", err)\n+        return nil, fmt.Errorf(\"stripe charge failed (key=%s): %w\", idempotencyKey, err)\n     }\n     defer resp.Body.Close()"
+    }
+  },
+  "logs": {
+    "frontend": {
+      "before_incident": [
+        {"timestamp": "2026-02-13T12:00:15Z", "level": "INFO", "message": "GET /checkout 200 in 245ms", "trace_id": "tr_200"},
+        {"timestamp": "2026-02-13T12:01:22Z", "level": "INFO", "message": "GET /checkout 200 in 198ms", "trace_id": "tr_201"},
+        {"timestamp": "2026-02-13T12:02:10Z", "level": "INFO", "message": "GET /api/recommendations 200 in 45ms", "user_id": "usr_8812"},
+        {"timestamp": "2026-02-13T12:15:33Z", "level": "INFO", "message": "GET /checkout 200 in 210ms", "trace_id": "tr_202"},
+        {"timestamp": "2026-02-13T13:22:01Z", "level": "INFO", "message": "GET /checkout 200 in 232ms", "trace_id": "tr_203"}
+      ],
+      "during_incident": [
+        {"timestamp": "2026-02-13T14:00:45Z", "level": "WARNING", "message": "GET /checkout 200 in 4250ms - slow response", "trace_id": "tr_300"},
+        {"timestamp": "2026-02-13T14:00:52Z", "level": "INFO", "message": "GET /api/recommendations 200 in 82ms", "user_id": "usr_9103"},
+        {"timestamp": "2026-02-13T14:01:12Z", "level": "WARNING", "message": "GET /checkout 200 in 5120ms - slow response", "trace_id": "tr_301"},
+        {"timestamp": "2026-02-13T14:01:38Z", "level": "WARNING", "message": "POST /api/payment/webhook 200 in 1250ms - elevated latency", "trace_id": "tr_350"},
+        {"timestamp": "2026-02-13T14:01:55Z", "level": "ERROR", "message": "GET /checkout 504 Gateway Timeout after 10000ms", "trace_id": "tr_302"},
+        {"timestamp": "2026-02-13T14:02:03Z", "level": "WARNING", "message": "GET /api/inventory/check 200 in 310ms - elevated", "trace_id": "tr_351"},
+        {"timestamp": "2026-02-13T14:02:22Z", "level": "WARNING", "message": "GET /checkout 200 in 6800ms - slow response", "trace_id": "tr_303"},
+        {"timestamp": "2026-02-13T14:03:10Z", "level": "INFO", "message": "GET /checkout 200 in 195ms", "trace_id": "tr_304"},
+        {"timestamp": "2026-02-13T14:03:28Z", "level": "INFO", "message": "GET /checkout 200 in 230ms", "trace_id": "tr_305"},
+        {"timestamp": "2026-02-13T14:03:45Z", "level": "WARNING", "message": "GET /checkout 200 in 7200ms - slow response", "trace_id": "tr_306"},
+        {"timestamp": "2026-02-13T14:04:12Z", "level": "ERROR", "message": "GET /checkout 504 Gateway Timeout after 10000ms", "trace_id": "tr_307"},
+        {"timestamp": "2026-02-13T14:05:01Z", "level": "WARNING", "message": "Connection pool warning: 48/64 active threads on checkout upstream", "component": "envoy-proxy"}
+      ]
+    },
+    "checkout": {
+      "before_incident": [
+        {"timestamp": "2026-02-13T12:00:16Z", "level": "INFO", "message": "Checkout started for order ord_5501", "trace_id": "tr_200"},
+        {"timestamp": "2026-02-13T12:00:16Z", "level": "INFO", "message": "Checkout completed in 0.22s for order ord_5501", "trace_id": "tr_200"},
+        {"timestamp": "2026-02-13T12:15:34Z", "level": "INFO", "message": "Checkout started for order ord_5502", "trace_id": "tr_202"},
+        {"timestamp": "2026-02-13T12:15:34Z", "level": "INFO", "message": "Checkout completed in 0.20s for order ord_5502", "trace_id": "tr_202"}
+      ],
+      "during_incident": [
+        {"timestamp": "2026-02-13T14:00:45Z", "level": "INFO", "message": "Checkout started for order ord_5510", "trace_id": "tr_300", "discount_code": "SUMMER2026"},
+        {"timestamp": "2026-02-13T14:00:49Z", "level": "WARNING", "message": "Slow downstream call: discount_calculation.calculate took 2820ms", "trace_id": "tr_300"},
+        {"timestamp": "2026-02-13T14:00:49Z", "level": "WARNING", "message": "Slow downstream call: payment.charge took 890ms (expected <300ms)", "trace_id": "tr_300"},
+        {"timestamp": "2026-02-13T14:00:49Z", "level": "INFO", "message": "Checkout completed in 4.21s for order ord_5510", "trace_id": "tr_300"},
+        {"timestamp": "2026-02-13T14:01:12Z", "level": "INFO", "message": "Checkout started for order ord_5511", "trace_id": "tr_301", "discount_code": "FLASH50"},
+        {"timestamp": "2026-02-13T14:01:17Z", "level": "WARNING", "message": "Slow downstream call: discount_calculation.calculate took 3640ms", "trace_id": "tr_301"},
+        {"timestamp": "2026-02-13T14:01:17Z", "level": "WARNING", "message": "Slow downstream call: payment.charge took 1050ms (expected <300ms)", "trace_id": "tr_301"},
+        {"timestamp": "2026-02-13T14:01:55Z", "level": "ERROR", "message": "Checkout timeout for order ord_5512 - upstream service timeout after 10s", "trace_id": "tr_302"},
+        {"timestamp": "2026-02-13T14:02:10Z", "level": "WARNING", "message": "Thread pool utilization at 75% (48/64) - consider scaling", "component": "threadpool-monitor"},
+        {"timestamp": "2026-02-13T14:02:22Z", "level": "WARNING", "message": "Slow downstream call: discount_calculation.calculate took 4150ms", "trace_id": "tr_303"},
+        {"timestamp": "2026-02-13T14:02:22Z", "level": "WARNING", "message": "Slow downstream call: payment.charge took 1120ms (expected <300ms)", "trace_id": "tr_303"},
+        {"timestamp": "2026-02-13T14:03:10Z", "level": "INFO", "message": "Checkout completed in 0.19s for order ord_5513", "trace_id": "tr_304"},
+        {"timestamp": "2026-02-13T14:03:28Z", "level": "INFO", "message": "Checkout completed in 0.23s for order ord_5514", "trace_id": "tr_305", "discount_code": "SAVE20"},
+        {"timestamp": "2026-02-13T14:03:45Z", "level": "WARNING", "message": "Slow downstream call: discount_calculation.calculate took 5450ms", "trace_id": "tr_306"},
+        {"timestamp": "2026-02-13T14:04:12Z", "level": "ERROR", "message": "Checkout timeout for order ord_5516 - upstream service timeout after 10s", "trace_id": "tr_307"},
+        {"timestamp": "2026-02-13T14:04:30Z", "level": "WARNING", "message": "PostgreSQL connection pool: 78/100 active connections", "component": "db-pool-monitor"}
+      ]
+    },
+    "payment": {
+      "before_incident": [
+        {"timestamp": "2026-02-13T12:00:16Z", "level": "INFO", "message": "Payment charged $142.50 for ord_5501 via stripe in 178ms", "trace_id": "tr_200"},
+        {"timestamp": "2026-02-13T12:15:35Z", "level": "INFO", "message": "Payment charged $89.00 for ord_5502 via stripe in 165ms", "trace_id": "tr_202"}
+      ],
+      "during_incident": [
+        {"timestamp": "2026-02-13T14:00:49Z", "level": "WARNING", "message": "Payment charge took 890ms for ord_5510 (stripe latency: 185ms, queue wait: 680ms)", "trace_id": "tr_300"},
+        {"timestamp": "2026-02-13T14:01:17Z", "level": "WARNING", "message": "Payment charge took 1050ms for ord_5511 (stripe latency: 192ms, queue wait: 830ms)", "trace_id": "tr_301"},
+        {"timestamp": "2026-02-13T14:01:55Z", "level": "ERROR", "message": "Payment charge timeout for ord_5512 - context deadline exceeded after 5s", "trace_id": "tr_302"},
+        {"timestamp": "2026-02-13T14:02:23Z", "level": "WARNING", "message": "Payment charge took 1120ms for ord_5513 (stripe latency: 178ms, queue wait: 910ms)", "trace_id": "tr_303"},
+        {"timestamp": "2026-02-13T14:02:45Z", "level": "WARNING", "message": "Go routine pool at 85% capacity (34/40 goroutines active)", "component": "runtime-monitor"},
+        {"timestamp": "2026-02-13T14:03:11Z", "level": "INFO", "message": "Payment charged $67.20 for ord_5513 via stripe in 172ms", "trace_id": "tr_304"},
+        {"timestamp": "2026-02-13T14:03:29Z", "level": "INFO", "message": "Payment charged $234.00 for ord_5514 via stripe in 181ms", "trace_id": "tr_305"},
+        {"timestamp": "2026-02-13T14:04:01Z", "level": "WARNING", "message": "Payment charge took 980ms for ord_5515 (stripe latency: 190ms, queue wait: 762ms)", "trace_id": "tr_306"},
+        {"timestamp": "2026-02-13T14:04:12Z", "level": "ERROR", "message": "Payment charge timeout for ord_5516 - context deadline exceeded", "trace_id": "tr_307"}
+      ]
+    },
+    "inventory": {
+      "before_incident": [
+        {"timestamp": "2026-02-13T12:00:16Z", "level": "INFO", "message": "Reserved 3 items for ord_5501 in 12ms", "trace_id": "tr_200"}
+      ],
+      "during_incident": [
+        {"timestamp": "2026-02-13T14:00:48Z", "level": "INFO", "message": "Reserved 47 items for ord_5510 in 245ms", "trace_id": "tr_300"},
+        {"timestamp": "2026-02-13T14:01:16Z", "level": "WARNING", "message": "GC pause detected: 185ms (generation 2 collection)", "component": "gc-monitor"},
+        {"timestamp": "2026-02-13T14:01:17Z", "level": "INFO", "message": "Reserved 62 items for ord_5511 in 310ms", "trace_id": "tr_301"},
+        {"timestamp": "2026-02-13T14:02:08Z", "level": "WARNING", "message": "GC pause detected: 220ms (generation 2 collection)", "component": "gc-monitor"},
+        {"timestamp": "2026-02-13T14:02:22Z", "level": "INFO", "message": "Reserved 85 items for ord_5513 in 275ms", "trace_id": "tr_303"},
+        {"timestamp": "2026-02-13T14:03:10Z", "level": "INFO", "message": "Reserved 4 items for ord_5513 in 14ms", "trace_id": "tr_304"},
+        {"timestamp": "2026-02-13T14:03:42Z", "level": "WARNING", "message": "GC pause detected: 165ms (generation 2 collection)", "component": "gc-monitor"},
+        {"timestamp": "2026-02-13T14:03:45Z", "level": "INFO", "message": "Reserved 93 items for ord_5515 in 290ms", "trace_id": "tr_306"}
+      ]
+    },
+    "discount_calculation": {
+      "before_incident": [
+        {"timestamp": "2026-02-13T12:00:16Z", "level": "INFO", "message": "Discount calculated: code=NONE, type=none, items=12, time=8ms", "trace_id": "tr_200"},
+        {"timestamp": "2026-02-13T12:01:22Z", "level": "INFO", "message": "Discount calculated: code=WELCOME10, type=standard, items=5, time=5ms", "trace_id": "tr_201"},
+        {"timestamp": "2026-02-13T12:15:34Z", "level": "INFO", "message": "Discount calculated: code=SAVE20, type=standard, items=8, time=6ms", "trace_id": "tr_202"}
+      ],
+      "during_incident": [
+        {"timestamp": "2026-02-13T14:00:46Z", "level": "INFO", "message": "Discount calculated: code=SUMMER2026, type=promotional, items=47, time=2820ms", "trace_id": "tr_300", "discount_code": "SUMMER2026"},
+        {"timestamp": "2026-02-13T14:01:13Z", "level": "INFO", "message": "Discount calculated: code=FLASH50, type=promotional, items=62, time=3640ms", "trace_id": "tr_301", "discount_code": "FLASH50"},
+        {"timestamp": "2026-02-13T14:01:56Z", "level": "ERROR", "message": "Discount calculation timeout: code=SUMMER2026, type=promotional, items=98, time=10000ms (incomplete)", "trace_id": "tr_302", "discount_code": "SUMMER2026"},
+        {"timestamp": "2026-02-13T14:02:23Z", "level": "INFO", "message": "Discount calculated: code=FLASH50, type=promotional, items=85, time=4150ms", "trace_id": "tr_303", "discount_code": "FLASH50"},
+        {"timestamp": "2026-02-13T14:03:10Z", "level": "INFO", "message": "Discount calculated: code=NONE, type=none, items=4, time=4ms", "trace_id": "tr_304"},
+        {"timestamp": "2026-02-13T14:03:28Z", "level": "INFO", "message": "Discount calculated: code=SAVE20, type=standard, items=8, time=6ms", "trace_id": "tr_305", "discount_code": "SAVE20"},
+        {"timestamp": "2026-02-13T14:03:46Z", "level": "INFO", "message": "Discount calculated: code=SUMMER2026, type=promotional, items=93, time=5450ms", "trace_id": "tr_306", "discount_code": "SUMMER2026"},
+        {"timestamp": "2026-02-13T14:04:12Z", "level": "ERROR", "message": "Discount calculation timeout: code=SUMMER2026, type=promotional, items=112, time=10000ms (incomplete)", "trace_id": "tr_307", "discount_code": "SUMMER2026"}
+      ]
+    },
+    "recommendation": {
+      "before_incident": [
+        {"timestamp": "2026-02-13T12:02:10Z", "level": "INFO", "message": "Recommendations generated for usr_8812 in 42ms (model=v3, cache=miss)", "user_id": "usr_8812"}
+      ],
+      "during_incident": [
+        {"timestamp": "2026-02-13T14:00:52Z", "level": "INFO", "message": "Recommendations generated for usr_9103 in 78ms (model=v3, cache=miss)", "user_id": "usr_9103"},
+        {"timestamp": "2026-02-13T14:01:35Z", "level": "INFO", "message": "Recommendations generated for usr_9104 in 65ms (model=v3, cache=hit)", "user_id": "usr_9104"},
+        {"timestamp": "2026-02-13T14:02:18Z", "level": "WARNING", "message": "GPU inference latency elevated: 45ms (threshold: 30ms)", "component": "gpu-monitor"},
+        {"timestamp": "2026-02-13T14:03:05Z", "level": "INFO", "message": "Recommendations generated for usr_9106 in 92ms (model=v3, cache=miss)", "user_id": "usr_9106"},
+        {"timestamp": "2026-02-13T14:04:22Z", "level": "WARNING", "message": "Redis cache eviction rate elevated: 12 keys/s", "component": "cache-monitor"}
+      ]
+    }
+  },
+  "traces": {
+    "tr_200": {
+      "trace_id": "tr_200",
+      "total_duration_ms": 245,
+      "spans": [
+        {"service": "frontend", "operation": "GET /checkout", "duration_ms": 245},
+        {"service": "checkout", "operation": "process_checkout", "duration_ms": 220, "parent": "frontend"},
+        {"service": "cart", "operation": "get_cart", "duration_ms": 15, "parent": "checkout"},
+        {"service": "discount_calculation", "operation": "calculate_discount", "duration_ms": 8, "parent": "checkout", "attributes": {"discount_code": "NONE", "discount_type": "none", "cart_items": 12, "db_queries": 1}},
+        {"service": "payment", "operation": "charge", "duration_ms": 178, "parent": "checkout", "attributes": {"provider": "stripe", "amount": "$142.50"}},
+        {"service": "inventory", "operation": "reserve_items", "duration_ms": 12, "parent": "checkout"}
+      ]
+    },
+    "tr_201": {
+      "trace_id": "tr_201",
+      "total_duration_ms": 210,
+      "spans": [
+        {"service": "frontend", "operation": "GET /checkout", "duration_ms": 210},
+        {"service": "checkout", "operation": "process_checkout", "duration_ms": 188, "parent": "frontend"},
+        {"service": "cart", "operation": "get_cart", "duration_ms": 11, "parent": "checkout"},
+        {"service": "discount_calculation", "operation": "calculate_discount", "duration_ms": 5, "parent": "checkout", "attributes": {"discount_code": "WELCOME10", "discount_type": "standard", "cart_items": 5, "db_queries": 1}},
+        {"service": "payment", "operation": "charge", "duration_ms": 165, "parent": "checkout", "attributes": {"provider": "stripe", "amount": "$89.00"}},
+        {"service": "inventory", "operation": "reserve_items", "duration_ms": 8, "parent": "checkout"}
+      ]
+    },
+    "tr_202": {
+      "trace_id": "tr_202",
+      "total_duration_ms": 198,
+      "spans": [
+        {"service": "frontend", "operation": "GET /checkout", "duration_ms": 198},
+        {"service": "checkout", "operation": "process_checkout", "duration_ms": 178, "parent": "frontend"},
+        {"service": "cart", "operation": "get_cart", "duration_ms": 14, "parent": "checkout"},
+        {"service": "discount_calculation", "operation": "calculate_discount", "duration_ms": 6, "parent": "checkout", "attributes": {"discount_code": "SAVE20", "discount_type": "standard", "cart_items": 8, "db_queries": 1}},
+        {"service": "payment", "operation": "charge", "duration_ms": 148, "parent": "checkout", "attributes": {"provider": "stripe", "amount": "$156.80"}},
+        {"service": "inventory", "operation": "reserve_items", "duration_ms": 10, "parent": "checkout"}
+      ]
+    },
+    "tr_203": {
+      "trace_id": "tr_203",
+      "total_duration_ms": 232,
+      "spans": [
+        {"service": "frontend", "operation": "GET /checkout", "duration_ms": 232},
+        {"service": "checkout", "operation": "process_checkout", "duration_ms": 208, "parent": "frontend"},
+        {"service": "cart", "operation": "get_cart", "duration_ms": 16, "parent": "checkout"},
+        {"service": "discount_calculation", "operation": "calculate_discount", "duration_ms": 7, "parent": "checkout", "attributes": {"discount_code": "NONE", "discount_type": "none", "cart_items": 15, "db_queries": 1}},
+        {"service": "payment", "operation": "charge", "duration_ms": 172, "parent": "checkout", "attributes": {"provider": "stripe", "amount": "$312.40"}},
+        {"service": "inventory", "operation": "reserve_items", "duration_ms": 13, "parent": "checkout"}
+      ]
+    },
+    "tr_300": {
+      "trace_id": "tr_300",
+      "total_duration_ms": 4250,
+      "spans": [
+        {"service": "frontend", "operation": "GET /checkout", "duration_ms": 4250},
+        {"service": "checkout", "operation": "process_checkout", "duration_ms": 4180, "parent": "frontend"},
+        {"service": "cart", "operation": "get_cart", "duration_ms": 42, "parent": "checkout", "attributes": {"cache": "miss", "items_fetched": 47}},
+        {"service": "discount_calculation", "operation": "calculate_discount", "duration_ms": 2820, "parent": "checkout", "attributes": {"discount_code": "SUMMER2026", "discount_type": "promotional", "cart_items": 47, "db_queries": 48}},
+        {"service": "payment", "operation": "charge", "duration_ms": 890, "parent": "checkout", "attributes": {"provider": "stripe", "amount": "$1,245.60", "stripe_latency_ms": 185, "queue_wait_ms": 680}},
+        {"service": "inventory", "operation": "reserve_items", "duration_ms": 245, "parent": "checkout", "attributes": {"items_reserved": 47, "gc_pause_included": true}},
+        {"service": "shipping", "operation": "estimate_delivery", "duration_ms": 28, "parent": "checkout"},
+        {"service": "notification", "operation": "send_confirmation", "duration_ms": 35, "parent": "checkout"}
+      ]
+    },
+    "tr_301": {
+      "trace_id": "tr_301",
+      "total_duration_ms": 5120,
+      "spans": [
+        {"service": "frontend", "operation": "GET /checkout", "duration_ms": 5120},
+        {"service": "checkout", "operation": "process_checkout", "duration_ms": 5050, "parent": "frontend"},
+        {"service": "cart", "operation": "get_cart", "duration_ms": 38, "parent": "checkout", "attributes": {"cache": "miss", "items_fetched": 62}},
+        {"service": "discount_calculation", "operation": "calculate_discount", "duration_ms": 3640, "parent": "checkout", "attributes": {"discount_code": "FLASH50", "discount_type": "promotional", "cart_items": 62, "db_queries": 63}},
+        {"service": "payment", "operation": "charge", "duration_ms": 1050, "parent": "checkout", "attributes": {"provider": "stripe", "amount": "$2,180.00", "stripe_latency_ms": 192, "queue_wait_ms": 830}},
+        {"service": "inventory", "operation": "reserve_items", "duration_ms": 310, "parent": "checkout", "attributes": {"items_reserved": 62, "gc_pause_included": true}},
+        {"service": "shipping", "operation": "estimate_delivery", "duration_ms": 32, "parent": "checkout"}
+      ]
+    },
+    "tr_302": {
+      "trace_id": "tr_302",
+      "total_duration_ms": 10000,
+      "spans": [
+        {"service": "frontend", "operation": "GET /checkout", "duration_ms": 10000, "error": true, "attributes": {"http_status": 504}},
+        {"service": "checkout", "operation": "process_checkout", "duration_ms": 10000, "parent": "frontend", "error": true, "attributes": {"error_type": "TimeoutError"}},
+        {"service": "cart", "operation": "get_cart", "duration_ms": 22, "parent": "checkout"},
+        {"service": "discount_calculation", "operation": "calculate_discount", "duration_ms": 10000, "parent": "checkout", "error": true, "attributes": {"discount_code": "SUMMER2026", "discount_type": "promotional", "cart_items": 98, "db_queries": 87, "status": "timeout"}},
+        {"service": "payment", "operation": "charge", "duration_ms": 0, "parent": "checkout", "attributes": {"status": "not_reached"}}
+      ]
+    },
+    "tr_303": {
+      "trace_id": "tr_303",
+      "total_duration_ms": 6800,
+      "spans": [
+        {"service": "frontend", "operation": "GET /checkout", "duration_ms": 6800},
+        {"service": "checkout", "operation": "process_checkout", "duration_ms": 6720, "parent": "frontend"},
+        {"service": "cart", "operation": "get_cart", "duration_ms": 55, "parent": "checkout", "attributes": {"cache": "miss", "items_fetched": 85}},
+        {"service": "discount_calculation", "operation": "calculate_discount", "duration_ms": 4150, "parent": "checkout", "attributes": {"discount_code": "FLASH50", "discount_type": "promotional", "cart_items": 85, "db_queries": 86}},
+        {"service": "payment", "operation": "charge", "duration_ms": 1120, "parent": "checkout", "attributes": {"provider": "stripe", "amount": "$3,400.00", "stripe_latency_ms": 178, "queue_wait_ms": 910}},
+        {"service": "inventory", "operation": "reserve_items", "duration_ms": 275, "parent": "checkout", "attributes": {"items_reserved": 85}},
+        {"service": "shipping", "operation": "estimate_delivery", "duration_ms": 30, "parent": "checkout"},
+        {"service": "notification", "operation": "send_confirmation", "duration_ms": 42, "parent": "checkout"}
+      ]
+    },
+    "tr_304": {
+      "trace_id": "tr_304",
+      "total_duration_ms": 195,
+      "spans": [
+        {"service": "frontend", "operation": "GET /checkout", "duration_ms": 195},
+        {"service": "checkout", "operation": "process_checkout", "duration_ms": 175, "parent": "frontend"},
+        {"service": "cart", "operation": "get_cart", "duration_ms": 9, "parent": "checkout", "attributes": {"cache": "hit", "items_fetched": 4}},
+        {"service": "discount_calculation", "operation": "calculate_discount", "duration_ms": 4, "parent": "checkout", "attributes": {"discount_code": "NONE", "discount_type": "none", "cart_items": 4, "db_queries": 1}},
+        {"service": "payment", "operation": "charge", "duration_ms": 172, "parent": "checkout", "attributes": {"provider": "stripe", "amount": "$67.20", "stripe_latency_ms": 168}},
+        {"service": "inventory", "operation": "reserve_items", "duration_ms": 14, "parent": "checkout"}
+      ]
+    },
+    "tr_305": {
+      "trace_id": "tr_305",
+      "total_duration_ms": 230,
+      "spans": [
+        {"service": "frontend", "operation": "GET /checkout", "duration_ms": 230},
+        {"service": "checkout", "operation": "process_checkout", "duration_ms": 208, "parent": "frontend"},
+        {"service": "cart", "operation": "get_cart", "duration_ms": 12, "parent": "checkout", "attributes": {"cache": "hit", "items_fetched": 8}},
+        {"service": "discount_calculation", "operation": "calculate_discount", "duration_ms": 6, "parent": "checkout", "attributes": {"discount_code": "SAVE20", "discount_type": "standard", "cart_items": 8, "db_queries": 1}},
+        {"service": "payment", "operation": "charge", "duration_ms": 181, "parent": "checkout", "attributes": {"provider": "stripe", "amount": "$234.00", "stripe_latency_ms": 175}},
+        {"service": "inventory", "operation": "reserve_items", "duration_ms": 10, "parent": "checkout"}
+      ]
+    },
+    "tr_306": {
+      "trace_id": "tr_306",
+      "total_duration_ms": 7200,
+      "spans": [
+        {"service": "frontend", "operation": "GET /checkout", "duration_ms": 7200},
+        {"service": "checkout", "operation": "process_checkout", "duration_ms": 7120, "parent": "frontend"},
+        {"service": "cart", "operation": "get_cart", "duration_ms": 48, "parent": "checkout", "attributes": {"cache": "miss", "items_fetched": 93}},
+        {"service": "discount_calculation", "operation": "calculate_discount", "duration_ms": 5450, "parent": "checkout", "attributes": {"discount_code": "SUMMER2026", "discount_type": "promotional", "cart_items": 93, "db_queries": 94}},
+        {"service": "payment", "operation": "charge", "duration_ms": 980, "parent": "checkout", "attributes": {"provider": "stripe", "amount": "$4,120.00", "stripe_latency_ms": 190, "queue_wait_ms": 762}},
+        {"service": "inventory", "operation": "reserve_items", "duration_ms": 290, "parent": "checkout", "attributes": {"items_reserved": 93, "gc_pause_included": true}},
+        {"service": "shipping", "operation": "estimate_delivery", "duration_ms": 35, "parent": "checkout"},
+        {"service": "notification", "operation": "send_confirmation", "duration_ms": 38, "parent": "checkout"}
+      ]
+    },
+    "tr_307": {
+      "trace_id": "tr_307",
+      "total_duration_ms": 10000,
+      "spans": [
+        {"service": "frontend", "operation": "GET /checkout", "duration_ms": 10000, "error": true, "attributes": {"http_status": 504}},
+        {"service": "checkout", "operation": "process_checkout", "duration_ms": 10000, "parent": "frontend", "error": true, "attributes": {"error_type": "TimeoutError"}},
+        {"service": "cart", "operation": "get_cart", "duration_ms": 18, "parent": "checkout"},
+        {"service": "discount_calculation", "operation": "calculate_discount", "duration_ms": 10000, "parent": "checkout", "error": true, "attributes": {"discount_code": "SUMMER2026", "discount_type": "promotional", "cart_items": 112, "db_queries": 95, "status": "timeout"}},
+        {"service": "payment", "operation": "charge", "duration_ms": 0, "parent": "checkout", "attributes": {"status": "not_reached"}},
+        {"service": "inventory", "operation": "reserve_items", "duration_ms": 0, "parent": "checkout", "attributes": {"status": "not_reached"}}
+      ]
+    }
+  },
+  "metrics": {
+    "frontend": {
+      "latency_p95": [
+        {"timestamp": "2026-02-13T10:00:00Z", "value": 230},
+        {"timestamp": "2026-02-13T10:15:00Z", "value": 242},
+        {"timestamp": "2026-02-13T10:30:00Z", "value": 238},
+        {"timestamp": "2026-02-13T10:45:00Z", "value": 225},
+        {"timestamp": "2026-02-13T11:00:00Z", "value": 220},
+        {"timestamp": "2026-02-13T11:15:00Z", "value": 235},
+        {"timestamp": "2026-02-13T11:30:00Z", "value": 228},
+        {"timestamp": "2026-02-13T11:45:00Z", "value": 245},
+        {"timestamp": "2026-02-13T12:00:00Z", "value": 232},
+        {"timestamp": "2026-02-13T12:15:00Z", "value": 240},
+        {"timestamp": "2026-02-13T12:30:00Z", "value": 236},
+        {"timestamp": "2026-02-13T12:45:00Z", "value": 252},
+        {"timestamp": "2026-02-13T13:00:00Z", "value": 248},
+        {"timestamp": "2026-02-13T13:15:00Z", "value": 235},
+        {"timestamp": "2026-02-13T13:30:00Z", "value": 242},
+        {"timestamp": "2026-02-13T13:45:00Z", "value": 265},
+        {"timestamp": "2026-02-13T14:00:00Z", "value": 3850},
+        {"timestamp": "2026-02-13T14:15:00Z", "value": 5200},
+        {"timestamp": "2026-02-13T14:30:00Z", "value": 4100},
+        {"timestamp": "2026-02-13T14:45:00Z", "value": 2200},
+        {"timestamp": "2026-02-13T15:00:00Z", "value": 680},
+        {"timestamp": "2026-02-13T15:15:00Z", "value": 310},
+        {"timestamp": "2026-02-13T15:30:00Z", "value": 258},
+        {"timestamp": "2026-02-13T15:45:00Z", "value": 240},
+        {"timestamp": "2026-02-13T16:00:00Z", "value": 235},
+        {"timestamp": "2026-02-13T16:15:00Z", "value": 228},
+        {"timestamp": "2026-02-13T16:30:00Z", "value": 245},
+        {"timestamp": "2026-02-13T16:45:00Z", "value": 232},
+        {"timestamp": "2026-02-13T17:00:00Z", "value": 238},
+        {"timestamp": "2026-02-13T17:15:00Z", "value": 240},
+        {"timestamp": "2026-02-13T17:30:00Z", "value": 248},
+        {"timestamp": "2026-02-13T17:45:00Z", "value": 275},
+        {"timestamp": "2026-02-13T18:00:00Z", "value": 4200},
+        {"timestamp": "2026-02-13T18:15:00Z", "value": 5500},
+        {"timestamp": "2026-02-13T18:30:00Z", "value": 4800},
+        {"timestamp": "2026-02-13T18:45:00Z", "value": 1850},
+        {"timestamp": "2026-02-13T19:00:00Z", "value": 520},
+        {"timestamp": "2026-02-13T19:15:00Z", "value": 280},
+        {"timestamp": "2026-02-13T19:30:00Z", "value": 245}
+      ],
+      "error_rate": [
+        {"timestamp": "2026-02-13T10:00:00Z", "value": 0.12},
+        {"timestamp": "2026-02-13T10:30:00Z", "value": 0.08},
+        {"timestamp": "2026-02-13T11:00:00Z", "value": 0.15},
+        {"timestamp": "2026-02-13T11:30:00Z", "value": 0.10},
+        {"timestamp": "2026-02-13T12:00:00Z", "value": 0.18},
+        {"timestamp": "2026-02-13T12:30:00Z", "value": 0.12},
+        {"timestamp": "2026-02-13T13:00:00Z", "value": 0.14},
+        {"timestamp": "2026-02-13T13:30:00Z", "value": 0.11},
+        {"timestamp": "2026-02-13T14:00:00Z", "value": 4.8},
+        {"timestamp": "2026-02-13T14:15:00Z", "value": 8.5},
+        {"timestamp": "2026-02-13T14:30:00Z", "value": 5.2},
+        {"timestamp": "2026-02-13T14:45:00Z", "value": 1.8},
+        {"timestamp": "2026-02-13T15:00:00Z", "value": 0.35},
+        {"timestamp": "2026-02-13T15:30:00Z", "value": 0.15},
+        {"timestamp": "2026-02-13T16:00:00Z", "value": 0.12},
+        {"timestamp": "2026-02-13T17:00:00Z", "value": 0.10},
+        {"timestamp": "2026-02-13T17:30:00Z", "value": 0.16},
+        {"timestamp": "2026-02-13T18:00:00Z", "value": 5.5},
+        {"timestamp": "2026-02-13T18:15:00Z", "value": 9.2},
+        {"timestamp": "2026-02-13T18:30:00Z", "value": 6.8},
+        {"timestamp": "2026-02-13T18:45:00Z", "value": 2.1},
+        {"timestamp": "2026-02-13T19:00:00Z", "value": 0.28},
+        {"timestamp": "2026-02-13T19:30:00Z", "value": 0.14}
+      ],
+      "request_rate": [
+        {"timestamp": "2026-02-13T10:00:00Z", "value": 385},
+        {"timestamp": "2026-02-13T10:30:00Z", "value": 392},
+        {"timestamp": "2026-02-13T11:00:00Z", "value": 405},
+        {"timestamp": "2026-02-13T11:30:00Z", "value": 398},
+        {"timestamp": "2026-02-13T12:00:00Z", "value": 420},
+        {"timestamp": "2026-02-13T12:30:00Z", "value": 435},
+        {"timestamp": "2026-02-13T13:00:00Z", "value": 412},
+        {"timestamp": "2026-02-13T13:30:00Z", "value": 425},
+        {"timestamp": "2026-02-13T14:00:00Z", "value": 680},
+        {"timestamp": "2026-02-13T14:15:00Z", "value": 720},
+        {"timestamp": "2026-02-13T14:30:00Z", "value": 695},
+        {"timestamp": "2026-02-13T14:45:00Z", "value": 580},
+        {"timestamp": "2026-02-13T15:00:00Z", "value": 450},
+        {"timestamp": "2026-02-13T15:30:00Z", "value": 415},
+        {"timestamp": "2026-02-13T16:00:00Z", "value": 405},
+        {"timestamp": "2026-02-13T17:00:00Z", "value": 395},
+        {"timestamp": "2026-02-13T17:30:00Z", "value": 410},
+        {"timestamp": "2026-02-13T18:00:00Z", "value": 650},
+        {"timestamp": "2026-02-13T18:15:00Z", "value": 710},
+        {"timestamp": "2026-02-13T18:30:00Z", "value": 680},
+        {"timestamp": "2026-02-13T18:45:00Z", "value": 545},
+        {"timestamp": "2026-02-13T19:00:00Z", "value": 430},
+        {"timestamp": "2026-02-13T19:30:00Z", "value": 400}
+      ]
+    },
+    "checkout": {
+      "latency_p95": [
+        {"timestamp": "2026-02-13T10:00:00Z", "value": 210},
+        {"timestamp": "2026-02-13T10:30:00Z", "value": 218},
+        {"timestamp": "2026-02-13T11:00:00Z", "value": 205},
+        {"timestamp": "2026-02-13T11:30:00Z", "value": 215},
+        {"timestamp": "2026-02-13T12:00:00Z", "value": 222},
+        {"timestamp": "2026-02-13T12:30:00Z", "value": 208},
+        {"timestamp": "2026-02-13T13:00:00Z", "value": 225},
+        {"timestamp": "2026-02-13T13:30:00Z", "value": 218},
+        {"timestamp": "2026-02-13T14:00:00Z", "value": 3600},
+        {"timestamp": "2026-02-13T14:15:00Z", "value": 4900},
+        {"timestamp": "2026-02-13T14:30:00Z", "value": 3800},
+        {"timestamp": "2026-02-13T14:45:00Z", "value": 1950},
+        {"timestamp": "2026-02-13T15:00:00Z", "value": 520},
+        {"timestamp": "2026-02-13T15:30:00Z", "value": 235},
+        {"timestamp": "2026-02-13T16:00:00Z", "value": 212},
+        {"timestamp": "2026-02-13T17:00:00Z", "value": 220},
+        {"timestamp": "2026-02-13T17:30:00Z", "value": 225},
+        {"timestamp": "2026-02-13T18:00:00Z", "value": 3900},
+        {"timestamp": "2026-02-13T18:15:00Z", "value": 5200},
+        {"timestamp": "2026-02-13T18:30:00Z", "value": 4500},
+        {"timestamp": "2026-02-13T18:45:00Z", "value": 1650},
+        {"timestamp": "2026-02-13T19:00:00Z", "value": 380},
+        {"timestamp": "2026-02-13T19:30:00Z", "value": 218}
+      ],
+      "error_rate": [
+        {"timestamp": "2026-02-13T10:00:00Z", "value": 0.08},
+        {"timestamp": "2026-02-13T11:00:00Z", "value": 0.12},
+        {"timestamp": "2026-02-13T12:00:00Z", "value": 0.10},
+        {"timestamp": "2026-02-13T13:00:00Z", "value": 0.09},
+        {"timestamp": "2026-02-13T14:00:00Z", "value": 6.2},
+        {"timestamp": "2026-02-13T14:15:00Z", "value": 11.5},
+        {"timestamp": "2026-02-13T14:30:00Z", "value": 7.8},
+        {"timestamp": "2026-02-13T15:00:00Z", "value": 0.45},
+        {"timestamp": "2026-02-13T16:00:00Z", "value": 0.10},
+        {"timestamp": "2026-02-13T17:00:00Z", "value": 0.11},
+        {"timestamp": "2026-02-13T18:00:00Z", "value": 7.5},
+        {"timestamp": "2026-02-13T18:15:00Z", "value": 12.8},
+        {"timestamp": "2026-02-13T18:30:00Z", "value": 9.2},
+        {"timestamp": "2026-02-13T19:00:00Z", "value": 0.35},
+        {"timestamp": "2026-02-13T19:30:00Z", "value": 0.10}
+      ],
+      "request_rate": [
+        {"timestamp": "2026-02-13T10:00:00Z", "value": 380},
+        {"timestamp": "2026-02-13T10:30:00Z", "value": 388},
+        {"timestamp": "2026-02-13T11:00:00Z", "value": 400},
+        {"timestamp": "2026-02-13T11:30:00Z", "value": 395},
+        {"timestamp": "2026-02-13T12:00:00Z", "value": 418},
+        {"timestamp": "2026-02-13T12:30:00Z", "value": 430},
+        {"timestamp": "2026-02-13T13:00:00Z", "value": 408},
+        {"timestamp": "2026-02-13T13:30:00Z", "value": 420},
+        {"timestamp": "2026-02-13T14:00:00Z", "value": 670},
+        {"timestamp": "2026-02-13T14:15:00Z", "value": 710},
+        {"timestamp": "2026-02-13T14:30:00Z", "value": 685},
+        {"timestamp": "2026-02-13T14:45:00Z", "value": 570},
+        {"timestamp": "2026-02-13T15:00:00Z", "value": 445},
+        {"timestamp": "2026-02-13T15:30:00Z", "value": 410},
+        {"timestamp": "2026-02-13T16:00:00Z", "value": 400},
+        {"timestamp": "2026-02-13T17:00:00Z", "value": 390},
+        {"timestamp": "2026-02-13T17:30:00Z", "value": 405},
+        {"timestamp": "2026-02-13T18:00:00Z", "value": 645},
+        {"timestamp": "2026-02-13T18:15:00Z", "value": 700},
+        {"timestamp": "2026-02-13T18:30:00Z", "value": 672},
+        {"timestamp": "2026-02-13T18:45:00Z", "value": 538},
+        {"timestamp": "2026-02-13T19:00:00Z", "value": 425},
+        {"timestamp": "2026-02-13T19:30:00Z", "value": 395}
+      ],
+      "thread_pool_active": [
+        {"timestamp": "2026-02-13T10:00:00Z", "value": 14},
+        {"timestamp": "2026-02-13T11:00:00Z", "value": 15},
+        {"timestamp": "2026-02-13T12:00:00Z", "value": 16},
+        {"timestamp": "2026-02-13T13:00:00Z", "value": 14},
+        {"timestamp": "2026-02-13T13:30:00Z", "value": 15},
+        {"timestamp": "2026-02-13T14:00:00Z", "value": 48},
+        {"timestamp": "2026-02-13T14:15:00Z", "value": 62},
+        {"timestamp": "2026-02-13T14:30:00Z", "value": 55},
+        {"timestamp": "2026-02-13T14:45:00Z", "value": 32},
+        {"timestamp": "2026-02-13T15:00:00Z", "value": 18},
+        {"timestamp": "2026-02-13T16:00:00Z", "value": 15},
+        {"timestamp": "2026-02-13T17:00:00Z", "value": 14},
+        {"timestamp": "2026-02-13T18:00:00Z", "value": 52},
+        {"timestamp": "2026-02-13T18:15:00Z", "value": 64},
+        {"timestamp": "2026-02-13T18:30:00Z", "value": 58},
+        {"timestamp": "2026-02-13T18:45:00Z", "value": 28},
+        {"timestamp": "2026-02-13T19:00:00Z", "value": 16},
+        {"timestamp": "2026-02-13T19:30:00Z", "value": 14}
+      ]
+    },
+    "payment": {
+      "latency_p95": [
+        {"timestamp": "2026-02-13T10:00:00Z", "value": 182},
+        {"timestamp": "2026-02-13T10:30:00Z", "value": 175},
+        {"timestamp": "2026-02-13T11:00:00Z", "value": 188},
+        {"timestamp": "2026-02-13T11:30:00Z", "value": 178},
+        {"timestamp": "2026-02-13T12:00:00Z", "value": 185},
+        {"timestamp": "2026-02-13T12:30:00Z", "value": 172},
+        {"timestamp": "2026-02-13T13:00:00Z", "value": 190},
+        {"timestamp": "2026-02-13T13:30:00Z", "value": 180},
+        {"timestamp": "2026-02-13T14:00:00Z", "value": 850},
+        {"timestamp": "2026-02-13T14:15:00Z", "value": 1100},
+        {"timestamp": "2026-02-13T14:30:00Z", "value": 920},
+        {"timestamp": "2026-02-13T14:45:00Z", "value": 450},
+        {"timestamp": "2026-02-13T15:00:00Z", "value": 210},
+        {"timestamp": "2026-02-13T15:30:00Z", "value": 185},
+        {"timestamp": "2026-02-13T16:00:00Z", "value": 178},
+        {"timestamp": "2026-02-13T17:00:00Z", "value": 185},
+        {"timestamp": "2026-02-13T17:30:00Z", "value": 192},
+        {"timestamp": "2026-02-13T18:00:00Z", "value": 920},
+        {"timestamp": "2026-02-13T18:15:00Z", "value": 1180},
+        {"timestamp": "2026-02-13T18:30:00Z", "value": 1050},
+        {"timestamp": "2026-02-13T18:45:00Z", "value": 380},
+        {"timestamp": "2026-02-13T19:00:00Z", "value": 198},
+        {"timestamp": "2026-02-13T19:30:00Z", "value": 180}
+      ],
+      "error_rate": [
+        {"timestamp": "2026-02-13T10:00:00Z", "value": 0.05},
+        {"timestamp": "2026-02-13T11:00:00Z", "value": 0.08},
+        {"timestamp": "2026-02-13T12:00:00Z", "value": 0.05},
+        {"timestamp": "2026-02-13T13:00:00Z", "value": 0.06},
+        {"timestamp": "2026-02-13T14:00:00Z", "value": 2.8},
+        {"timestamp": "2026-02-13T14:15:00Z", "value": 4.5},
+        {"timestamp": "2026-02-13T14:30:00Z", "value": 3.2},
+        {"timestamp": "2026-02-13T15:00:00Z", "value": 0.12},
+        {"timestamp": "2026-02-13T16:00:00Z", "value": 0.06},
+        {"timestamp": "2026-02-13T17:00:00Z", "value": 0.05},
+        {"timestamp": "2026-02-13T18:00:00Z", "value": 3.5},
+        {"timestamp": "2026-02-13T18:15:00Z", "value": 5.2},
+        {"timestamp": "2026-02-13T18:30:00Z", "value": 3.8},
+        {"timestamp": "2026-02-13T19:00:00Z", "value": 0.10},
+        {"timestamp": "2026-02-13T19:30:00Z", "value": 0.05}
+      ]
+    },
+    "inventory": {
+      "latency_p95": [
+        {"timestamp": "2026-02-13T10:00:00Z", "value": 14},
+        {"timestamp": "2026-02-13T11:00:00Z", "value": 12},
+        {"timestamp": "2026-02-13T12:00:00Z", "value": 15},
+        {"timestamp": "2026-02-13T13:00:00Z", "value": 13},
+        {"timestamp": "2026-02-13T13:30:00Z", "value": 180},
+        {"timestamp": "2026-02-13T14:00:00Z", "value": 285},
+        {"timestamp": "2026-02-13T14:15:00Z", "value": 320},
+        {"timestamp": "2026-02-13T14:30:00Z", "value": 195},
+        {"timestamp": "2026-02-13T14:45:00Z", "value": 45},
+        {"timestamp": "2026-02-13T15:00:00Z", "value": 15},
+        {"timestamp": "2026-02-13T16:00:00Z", "value": 12},
+        {"timestamp": "2026-02-13T17:00:00Z", "value": 14},
+        {"timestamp": "2026-02-13T17:30:00Z", "value": 165},
+        {"timestamp": "2026-02-13T18:00:00Z", "value": 310},
+        {"timestamp": "2026-02-13T18:15:00Z", "value": 345},
+        {"timestamp": "2026-02-13T18:30:00Z", "value": 220},
+        {"timestamp": "2026-02-13T18:45:00Z", "value": 38},
+        {"timestamp": "2026-02-13T19:00:00Z", "value": 14},
+        {"timestamp": "2026-02-13T19:30:00Z", "value": 12}
+      ],
+      "gc_pause_ms": [
+        {"timestamp": "2026-02-13T10:00:00Z", "value": 2},
+        {"timestamp": "2026-02-13T11:00:00Z", "value": 3},
+        {"timestamp": "2026-02-13T12:00:00Z", "value": 2},
+        {"timestamp": "2026-02-13T13:00:00Z", "value": 4},
+        {"timestamp": "2026-02-13T13:30:00Z", "value": 145},
+        {"timestamp": "2026-02-13T14:00:00Z", "value": 215},
+        {"timestamp": "2026-02-13T14:15:00Z", "value": 260},
+        {"timestamp": "2026-02-13T14:30:00Z", "value": 150},
+        {"timestamp": "2026-02-13T15:00:00Z", "value": 5},
+        {"timestamp": "2026-02-13T16:00:00Z", "value": 3},
+        {"timestamp": "2026-02-13T17:00:00Z", "value": 2},
+        {"timestamp": "2026-02-13T17:30:00Z", "value": 125},
+        {"timestamp": "2026-02-13T18:00:00Z", "value": 245},
+        {"timestamp": "2026-02-13T18:15:00Z", "value": 280},
+        {"timestamp": "2026-02-13T18:30:00Z", "value": 165},
+        {"timestamp": "2026-02-13T19:00:00Z", "value": 4},
+        {"timestamp": "2026-02-13T19:30:00Z", "value": 2}
+      ]
+    },
+    "discount_calculation": {
+      "latency_p95": [
+        {"timestamp": "2026-02-13T10:00:00Z", "value": 8},
+        {"timestamp": "2026-02-13T10:30:00Z", "value": 7},
+        {"timestamp": "2026-02-13T11:00:00Z", "value": 9},
+        {"timestamp": "2026-02-13T11:30:00Z", "value": 6},
+        {"timestamp": "2026-02-13T12:00:00Z", "value": 8},
+        {"timestamp": "2026-02-13T12:30:00Z", "value": 7},
+        {"timestamp": "2026-02-13T13:00:00Z", "value": 10},
+        {"timestamp": "2026-02-13T13:30:00Z", "value": 8},
+        {"timestamp": "2026-02-13T14:00:00Z", "value": 2850},
+        {"timestamp": "2026-02-13T14:15:00Z", "value": 4200},
+        {"timestamp": "2026-02-13T14:30:00Z", "value": 3100},
+        {"timestamp": "2026-02-13T14:45:00Z", "value": 1200},
+        {"timestamp": "2026-02-13T15:00:00Z", "value": 12},
+        {"timestamp": "2026-02-13T15:30:00Z", "value": 8},
+        {"timestamp": "2026-02-13T16:00:00Z", "value": 7},
+        {"timestamp": "2026-02-13T17:00:00Z", "value": 9},
+        {"timestamp": "2026-02-13T17:30:00Z", "value": 8},
+        {"timestamp": "2026-02-13T18:00:00Z", "value": 3200},
+        {"timestamp": "2026-02-13T18:15:00Z", "value": 4800},
+        {"timestamp": "2026-02-13T18:30:00Z", "value": 3600},
+        {"timestamp": "2026-02-13T18:45:00Z", "value": 980},
+        {"timestamp": "2026-02-13T19:00:00Z", "value": 10},
+        {"timestamp": "2026-02-13T19:30:00Z", "value": 7}
+      ],
+      "db_queries_per_request": [
+        {"timestamp": "2026-02-13T10:00:00Z", "value": 1.2},
+        {"timestamp": "2026-02-13T10:30:00Z", "value": 1.1},
+        {"timestamp": "2026-02-13T11:00:00Z", "value": 1.3},
+        {"timestamp": "2026-02-13T11:30:00Z", "value": 1.1},
+        {"timestamp": "2026-02-13T12:00:00Z", "value": 1.2},
+        {"timestamp": "2026-02-13T12:30:00Z", "value": 1.4},
+        {"timestamp": "2026-02-13T13:00:00Z", "value": 1.2},
+        {"timestamp": "2026-02-13T13:30:00Z", "value": 1.3},
+        {"timestamp": "2026-02-13T14:00:00Z", "value": 38.5},
+        {"timestamp": "2026-02-13T14:15:00Z", "value": 55.2},
+        {"timestamp": "2026-02-13T14:30:00Z", "value": 42.8},
+        {"timestamp": "2026-02-13T14:45:00Z", "value": 18.4},
+        {"timestamp": "2026-02-13T15:00:00Z", "value": 1.5},
+        {"timestamp": "2026-02-13T15:30:00Z", "value": 1.2},
+        {"timestamp": "2026-02-13T16:00:00Z", "value": 1.1},
+        {"timestamp": "2026-02-13T17:00:00Z", "value": 1.3},
+        {"timestamp": "2026-02-13T17:30:00Z", "value": 1.2},
+        {"timestamp": "2026-02-13T18:00:00Z", "value": 45.1},
+        {"timestamp": "2026-02-13T18:15:00Z", "value": 62.5},
+        {"timestamp": "2026-02-13T18:30:00Z", "value": 48.2},
+        {"timestamp": "2026-02-13T18:45:00Z", "value": 15.8},
+        {"timestamp": "2026-02-13T19:00:00Z", "value": 1.4},
+        {"timestamp": "2026-02-13T19:30:00Z", "value": 1.2}
+      ],
+      "cache_hit_rate": [
+        {"timestamp": "2026-02-13T10:00:00Z", "value": 94.2},
+        {"timestamp": "2026-02-13T10:30:00Z", "value": 95.1},
+        {"timestamp": "2026-02-13T11:00:00Z", "value": 93.8},
+        {"timestamp": "2026-02-13T11:30:00Z", "value": 94.5},
+        {"timestamp": "2026-02-13T12:00:00Z", "value": 95.0},
+        {"timestamp": "2026-02-13T12:30:00Z", "value": 93.2},
+        {"timestamp": "2026-02-13T13:00:00Z", "value": 94.8},
+        {"timestamp": "2026-02-13T13:30:00Z", "value": 94.0},
+        {"timestamp": "2026-02-13T14:00:00Z", "value": 28.5},
+        {"timestamp": "2026-02-13T14:15:00Z", "value": 18.2},
+        {"timestamp": "2026-02-13T14:30:00Z", "value": 32.5},
+        {"timestamp": "2026-02-13T14:45:00Z", "value": 68.0},
+        {"timestamp": "2026-02-13T15:00:00Z", "value": 92.5},
+        {"timestamp": "2026-02-13T15:30:00Z", "value": 94.8},
+        {"timestamp": "2026-02-13T16:00:00Z", "value": 95.2},
+        {"timestamp": "2026-02-13T17:00:00Z", "value": 94.0},
+        {"timestamp": "2026-02-13T17:30:00Z", "value": 93.5},
+        {"timestamp": "2026-02-13T18:00:00Z", "value": 22.8},
+        {"timestamp": "2026-02-13T18:15:00Z", "value": 15.5},
+        {"timestamp": "2026-02-13T18:30:00Z", "value": 28.8},
+        {"timestamp": "2026-02-13T18:45:00Z", "value": 72.0},
+        {"timestamp": "2026-02-13T19:00:00Z", "value": 93.5},
+        {"timestamp": "2026-02-13T19:30:00Z", "value": 95.0}
+      ]
+    },
+    "redis": {
+      "memory_usage_mb": [
+        {"timestamp": "2026-02-13T10:00:00Z", "value": 452},
+        {"timestamp": "2026-02-13T10:30:00Z", "value": 455},
+        {"timestamp": "2026-02-13T11:00:00Z", "value": 458},
+        {"timestamp": "2026-02-13T11:30:00Z", "value": 462},
+        {"timestamp": "2026-02-13T12:00:00Z", "value": 465},
+        {"timestamp": "2026-02-13T12:30:00Z", "value": 468},
+        {"timestamp": "2026-02-13T13:00:00Z", "value": 472},
+        {"timestamp": "2026-02-13T13:30:00Z", "value": 475},
+        {"timestamp": "2026-02-13T14:00:00Z", "value": 498},
+        {"timestamp": "2026-02-13T14:15:00Z", "value": 508},
+        {"timestamp": "2026-02-13T14:30:00Z", "value": 512},
+        {"timestamp": "2026-02-13T14:45:00Z", "value": 505},
+        {"timestamp": "2026-02-13T15:00:00Z", "value": 498},
+        {"timestamp": "2026-02-13T15:30:00Z", "value": 492},
+        {"timestamp": "2026-02-13T16:00:00Z", "value": 488},
+        {"timestamp": "2026-02-13T17:00:00Z", "value": 482},
+        {"timestamp": "2026-02-13T17:30:00Z", "value": 485},
+        {"timestamp": "2026-02-13T18:00:00Z", "value": 510},
+        {"timestamp": "2026-02-13T18:15:00Z", "value": 522},
+        {"timestamp": "2026-02-13T18:30:00Z", "value": 528},
+        {"timestamp": "2026-02-13T18:45:00Z", "value": 518},
+        {"timestamp": "2026-02-13T19:00:00Z", "value": 508},
+        {"timestamp": "2026-02-13T19:30:00Z", "value": 498}
+      ],
+      "cache_miss_rate": [
+        {"timestamp": "2026-02-13T10:00:00Z", "value": 5.8},
+        {"timestamp": "2026-02-13T10:30:00Z", "value": 4.9},
+        {"timestamp": "2026-02-13T11:00:00Z", "value": 6.2},
+        {"timestamp": "2026-02-13T11:30:00Z", "value": 5.5},
+        {"timestamp": "2026-02-13T12:00:00Z", "value": 5.0},
+        {"timestamp": "2026-02-13T12:30:00Z", "value": 6.8},
+        {"timestamp": "2026-02-13T13:00:00Z", "value": 5.2},
+        {"timestamp": "2026-02-13T13:30:00Z", "value": 6.0},
+        {"timestamp": "2026-02-13T14:00:00Z", "value": 52.5},
+        {"timestamp": "2026-02-13T14:15:00Z", "value": 68.2},
+        {"timestamp": "2026-02-13T14:30:00Z", "value": 55.8},
+        {"timestamp": "2026-02-13T14:45:00Z", "value": 22.5},
+        {"timestamp": "2026-02-13T15:00:00Z", "value": 7.5},
+        {"timestamp": "2026-02-13T15:30:00Z", "value": 5.2},
+        {"timestamp": "2026-02-13T16:00:00Z", "value": 4.8},
+        {"timestamp": "2026-02-13T17:00:00Z", "value": 6.0},
+        {"timestamp": "2026-02-13T17:30:00Z", "value": 6.5},
+        {"timestamp": "2026-02-13T18:00:00Z", "value": 58.5},
+        {"timestamp": "2026-02-13T18:15:00Z", "value": 72.0},
+        {"timestamp": "2026-02-13T18:30:00Z", "value": 62.2},
+        {"timestamp": "2026-02-13T18:45:00Z", "value": 18.8},
+        {"timestamp": "2026-02-13T19:00:00Z", "value": 6.5},
+        {"timestamp": "2026-02-13T19:30:00Z", "value": 5.0}
+      ]
+    },
+    "postgres_main": {
+      "active_connections": [
+        {"timestamp": "2026-02-13T10:00:00Z", "value": 35},
+        {"timestamp": "2026-02-13T10:30:00Z", "value": 38},
+        {"timestamp": "2026-02-13T11:00:00Z", "value": 36},
+        {"timestamp": "2026-02-13T11:30:00Z", "value": 40},
+        {"timestamp": "2026-02-13T12:00:00Z", "value": 42},
+        {"timestamp": "2026-02-13T12:30:00Z", "value": 39},
+        {"timestamp": "2026-02-13T13:00:00Z", "value": 41},
+        {"timestamp": "2026-02-13T13:30:00Z", "value": 38},
+        {"timestamp": "2026-02-13T14:00:00Z", "value": 78},
+        {"timestamp": "2026-02-13T14:15:00Z", "value": 92},
+        {"timestamp": "2026-02-13T14:30:00Z", "value": 85},
+        {"timestamp": "2026-02-13T14:45:00Z", "value": 58},
+        {"timestamp": "2026-02-13T15:00:00Z", "value": 42},
+        {"timestamp": "2026-02-13T15:30:00Z", "value": 38},
+        {"timestamp": "2026-02-13T16:00:00Z", "value": 36},
+        {"timestamp": "2026-02-13T17:00:00Z", "value": 40},
+        {"timestamp": "2026-02-13T17:30:00Z", "value": 42},
+        {"timestamp": "2026-02-13T18:00:00Z", "value": 82},
+        {"timestamp": "2026-02-13T18:15:00Z", "value": 95},
+        {"timestamp": "2026-02-13T18:30:00Z", "value": 88},
+        {"timestamp": "2026-02-13T18:45:00Z", "value": 52},
+        {"timestamp": "2026-02-13T19:00:00Z", "value": 40},
+        {"timestamp": "2026-02-13T19:30:00Z", "value": 37}
+      ],
+      "query_latency_ms": [
+        {"timestamp": "2026-02-13T10:00:00Z", "value": 2.8},
+        {"timestamp": "2026-02-13T11:00:00Z", "value": 3.1},
+        {"timestamp": "2026-02-13T12:00:00Z", "value": 2.5},
+        {"timestamp": "2026-02-13T13:00:00Z", "value": 3.0},
+        {"timestamp": "2026-02-13T14:00:00Z", "value": 12.5},
+        {"timestamp": "2026-02-13T14:15:00Z", "value": 15.2},
+        {"timestamp": "2026-02-13T14:30:00Z", "value": 10.8},
+        {"timestamp": "2026-02-13T15:00:00Z", "value": 3.5},
+        {"timestamp": "2026-02-13T16:00:00Z", "value": 2.8},
+        {"timestamp": "2026-02-13T17:00:00Z", "value": 3.2},
+        {"timestamp": "2026-02-13T18:00:00Z", "value": 14.0},
+        {"timestamp": "2026-02-13T18:15:00Z", "value": 16.8},
+        {"timestamp": "2026-02-13T18:30:00Z", "value": 12.2},
+        {"timestamp": "2026-02-13T19:00:00Z", "value": 3.2},
+        {"timestamp": "2026-02-13T19:30:00Z", "value": 2.8}
+      ]
+    },
+    "recommendation": {
+      "latency_p95": [
+        {"timestamp": "2026-02-13T10:00:00Z", "value": 45},
+        {"timestamp": "2026-02-13T10:30:00Z", "value": 42},
+        {"timestamp": "2026-02-13T11:00:00Z", "value": 48},
+        {"timestamp": "2026-02-13T11:30:00Z", "value": 44},
+        {"timestamp": "2026-02-13T12:00:00Z", "value": 68},
+        {"timestamp": "2026-02-13T12:30:00Z", "value": 72},
+        {"timestamp": "2026-02-13T13:00:00Z", "value": 65},
+        {"timestamp": "2026-02-13T13:30:00Z", "value": 70},
+        {"timestamp": "2026-02-13T14:00:00Z", "value": 88},
+        {"timestamp": "2026-02-13T14:15:00Z", "value": 95},
+        {"timestamp": "2026-02-13T14:30:00Z", "value": 82},
+        {"timestamp": "2026-02-13T15:00:00Z", "value": 75},
+        {"timestamp": "2026-02-13T16:00:00Z", "value": 68},
+        {"timestamp": "2026-02-13T17:00:00Z", "value": 62},
+        {"timestamp": "2026-02-13T18:00:00Z", "value": 92},
+        {"timestamp": "2026-02-13T18:15:00Z", "value": 98},
+        {"timestamp": "2026-02-13T18:30:00Z", "value": 85},
+        {"timestamp": "2026-02-13T19:00:00Z", "value": 72},
+        {"timestamp": "2026-02-13T19:30:00Z", "value": 65}
+      ]
+    }
+  },
+  "runbook_matches": {
+    "checkout_latency": "checkout_service",
+    "payment_timeouts": "payment_service",
+    "discount_errors": "discount_service",
+    "database_queries": "discount_service",
+    "cache_misses": "redis",
+    "gc_pauses": "inventory_service"
+  }
+}

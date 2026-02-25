@@ -1,0 +1,368 @@
+{
+  "name": "third_party_outage",
+  "description": "External payment API degradation causing checkout failures",
+  "services": {
+    "frontend": {"type": "Next.js", "port": 3000},
+    "checkout": {"type": "Python FastAPI", "port": 8001},
+    "payment": {"type": "Go", "port": 8004},
+    "inventory": {"type": "Go", "port": 8005},
+    "cart": {"type": "Python FastAPI", "port": 8002},
+    "notification": {"type": "Python", "port": 8008}
+  },
+  "service_graph": {
+    "nodes": [
+      {"id": "user", "label": "User", "type": "external", "healthy": true},
+      {"id": "frontend", "label": "Frontend", "type": "service", "healthy": true},
+      {"id": "checkout", "label": "Checkout", "type": "service", "healthy": false},
+      {"id": "payment", "label": "Payment", "type": "service", "healthy": false},
+      {"id": "cart", "label": "Cart Service", "type": "service", "healthy": true},
+      {"id": "inventory", "label": "Inventory", "type": "service", "healthy": true},
+      {"id": "notification", "label": "Notification", "type": "service", "healthy": true},
+      {"id": "postgres_main", "label": "PostgreSQL", "type": "database", "healthy": true},
+      {"id": "redis", "label": "Redis", "type": "database", "healthy": true},
+      {"id": "stripe_api", "label": "Stripe API", "type": "external", "healthy": false}
+    ],
+    "edges": [
+      {"source": "user", "target": "frontend"},
+      {"source": "frontend", "target": "checkout"},
+      {"source": "checkout", "target": "cart"},
+      {"source": "checkout", "target": "payment", "latency": "high"},
+      {"source": "checkout", "target": "inventory"},
+      {"source": "checkout", "target": "notification"},
+      {"source": "checkout", "target": "postgres_main"},
+      {"source": "payment", "target": "stripe_api", "latency": "high"},
+      {"source": "payment", "target": "postgres_main"},
+      {"source": "cart", "target": "redis"},
+      {"source": "inventory", "target": "postgres_main"},
+      {"source": "notification", "target": "redis"}
+    ]
+  },
+  "deployments": [
+    {
+      "id": "dep_003",
+      "service": "checkout",
+      "version": "v2026.02.11-09-00",
+      "timestamp": "2026-02-11T09:00:00Z",
+      "author": "alice@example.com",
+      "summary": "Update database schema for order tracking",
+      "status": "success"
+    },
+    {
+      "id": "dep_004",
+      "service": "inventory",
+      "version": "v2026.02.12-15-00",
+      "timestamp": "2026-02-12T15:00:00Z",
+      "author": "charlie@example.com",
+      "summary": "Add caching layer for product lookups",
+      "status": "success"
+    },
+    {
+      "id": "dep_007",
+      "service": "payment",
+      "version": "v2026.02.13-12-00",
+      "timestamp": "2026-02-13T12:00:00Z",
+      "author": "bob@example.com",
+      "summary": "Upgrade Stripe SDK to v14.3 with new webhook signature verification",
+      "status": "success"
+    },
+    {
+      "id": "dep_008",
+      "service": "notification",
+      "version": "v2026.02.13-14-30",
+      "timestamp": "2026-02-13T14:30:00Z",
+      "author": "diana@example.com",
+      "summary": "Add SMS fallback for failed email deliveries",
+      "status": "success"
+    }
+  ],
+  "deployment_diffs": {
+    "dep_003": {
+      "files_changed": 3,
+      "additions": 25,
+      "deletions": 8,
+      "diff": "diff --git a/checkout/models.py b/checkout/models.py\nindex aaa1111..bbb2222 100644\n--- a/checkout/models.py\n+++ b/checkout/models.py\n@@ -12,6 +12,10 @@ class Order(Base):\n     user_id = Column(Integer, nullable=False)\n     total_amount = Column(Numeric(10, 2), nullable=False)\n     status = Column(String(50), default='pending')\n+    tracking_number = Column(String(100))\n+    shipping_carrier = Column(String(50))\n+    estimated_delivery = Column(DateTime)\n+    \n     created_at = Column(DateTime, default=datetime.utcnow)\n     updated_at = Column(DateTime, onupdate=datetime.utcnow)"
+    },
+    "dep_007": {
+      "files_changed": 2,
+      "additions": 32,
+      "deletions": 15,
+      "diff": "diff --git a/payment/stripe_client.go b/payment/stripe_client.go\nindex 1234567..abcdefg 100644\n--- a/payment/stripe_client.go\n+++ b/payment/stripe_client.go\n@@ -8,15 +8,30 @@ import (\n+    stripe \"github.com/stripe/stripe-go/v14\"\n+    \"github.com/stripe/stripe-go/v14/charge\"\n+    \"github.com/stripe/stripe-go/v14/webhook\"\n-    stripe \"github.com/stripe/stripe-go/v12\"\n-    \"github.com/stripe/stripe-go/v12/charge\"\n \n func (c *Client) ProcessCharge(ctx context.Context, req ChargeRequest) (*ChargeResponse, error) {\n-    stripe.Key = c.apiKey\n-    params := &stripe.ChargeParams{\n-        Amount:   stripe.Int64(req.AmountCents),\n-        Currency: stripe.String(\"usd\"),\n-    }\n-    ch, err := charge.New(params)\n+    stripe.Key = c.apiKey\n+    params := &stripe.ChargeParams{\n+        Amount:      stripe.Int64(req.AmountCents),\n+        Currency:    stripe.String(\"usd\"),\n+        Description: stripe.String(req.Description),\n+    }\n+    params.SetIdempotencyKey(req.IdempotencyKey)\n+    params.AddMetadata(\"order_id\", req.OrderID)\n+    ch, err := charge.New(params)\n     if err != nil {\n         return nil, fmt.Errorf(\"stripe charge failed: %w\", err)\n     }\n+\n+func (c *Client) VerifyWebhookSignature(payload []byte, sig string) (stripe.Event, error) {\n+    return webhook.ConstructEvent(payload, sig, c.webhookSecret)\n+}"
+    }
+  },
+  "logs": {
+    "checkout": {
+      "before_incident": [
+        {"timestamp": "2026-02-13T15:48:12Z", "level": "INFO", "message": "Payment processed successfully for ord_99012 in 310ms", "order_id": "ord_99012", "trace_id": "tr_100"},
+        {"timestamp": "2026-02-13T15:49:33Z", "level": "INFO", "message": "Payment processed successfully for ord_99013 in 298ms", "order_id": "ord_99013", "trace_id": "tr_101"},
+        {"timestamp": "2026-02-13T15:51:05Z", "level": "INFO", "message": "Payment processed successfully for ord_99014 in 315ms", "order_id": "ord_99014", "trace_id": "tr_102"}
+      ],
+      "during_incident": [
+        {"timestamp": "2026-02-13T15:53:22Z", "level": "ERROR", "message": "Payment failed for ord_99015: downstream timeout after 10s", "order_id": "ord_99015", "trace_id": "tr_110"},
+        {"timestamp": "2026-02-13T15:53:45Z", "level": "ERROR", "message": "Payment failed for ord_99016: downstream timeout after 10s", "order_id": "ord_99016", "trace_id": "tr_111"},
+        {"timestamp": "2026-02-13T15:54:12Z", "level": "ERROR", "message": "Payment failed for ord_99017: downstream returned 503", "order_id": "ord_99017", "trace_id": "tr_112"},
+        {"timestamp": "2026-02-13T15:54:28Z", "level": "WARNING", "message": "Checkout degraded: 8/10 last payment attempts failed", "component": "circuit-breaker"},
+        {"timestamp": "2026-02-13T15:54:45Z", "level": "ERROR", "message": "Payment failed for ord_99018: downstream timeout", "order_id": "ord_99018"},
+        {"timestamp": "2026-02-13T15:55:01Z", "level": "WARNING", "message": "Thread pool utilization rising: 42/64 (66%)", "component": "threadpool"},
+        {"timestamp": "2026-02-13T15:55:34Z", "level": "ERROR", "message": "Payment failed for ord_99019: downstream returned 503", "order_id": "ord_99019", "trace_id": "tr_113"},
+        {"timestamp": "2026-02-13T15:56:12Z", "level": "WARNING", "message": "Circuit breaker OPEN for payment service — all requests will fail fast", "component": "circuit-breaker"},
+        {"timestamp": "2026-02-13T15:56:22Z", "level": "ERROR", "message": "Payment circuit breaker open — order ord_99020 rejected immediately", "order_id": "ord_99020"},
+        {"timestamp": "2026-02-13T15:57:05Z", "level": "WARNING", "message": "Circuit breaker HALF-OPEN — allowing probe request", "component": "circuit-breaker"},
+        {"timestamp": "2026-02-13T15:57:08Z", "level": "ERROR", "message": "Probe request failed — circuit breaker back to OPEN", "component": "circuit-breaker"},
+        {"timestamp": "2026-02-13T15:58:00Z", "level": "WARNING", "message": "PostgreSQL connection pool: 62/100 active — elevated from checkout retries", "component": "db-pool"}
+      ]
+    },
+    "payment": {
+      "before_incident": [
+        {"timestamp": "2026-02-13T15:48:13Z", "level": "INFO", "message": "Stripe charge succeeded: $142.50 for ord_99012 in 175ms", "trace_id": "tr_100", "provider": "stripe"},
+        {"timestamp": "2026-02-13T15:49:34Z", "level": "INFO", "message": "Stripe charge succeeded: $89.00 for ord_99013 in 168ms", "trace_id": "tr_101", "provider": "stripe"},
+        {"timestamp": "2026-02-13T15:51:06Z", "level": "INFO", "message": "Stripe charge succeeded: $234.00 for ord_99014 in 182ms", "trace_id": "tr_102", "provider": "stripe"}
+      ],
+      "during_incident": [
+        {"timestamp": "2026-02-13T15:53:22Z", "level": "ERROR", "message": "Stripe API returned 503 Service Unavailable for ord_99015", "provider": "stripe", "order_id": "ord_99015", "trace_id": "tr_110"},
+        {"timestamp": "2026-02-13T15:53:22Z", "level": "WARNING", "message": "Retry 1/3 for ord_99015 — stripe 503", "provider": "stripe"},
+        {"timestamp": "2026-02-13T15:53:25Z", "level": "WARNING", "message": "Retry 2/3 for ord_99015 — stripe 503", "provider": "stripe"},
+        {"timestamp": "2026-02-13T15:53:28Z", "level": "ERROR", "message": "All retries exhausted for ord_99015 — stripe returning 503 consistently", "provider": "stripe"},
+        {"timestamp": "2026-02-13T15:53:45Z", "level": "ERROR", "message": "Stripe API connection timeout for ord_99016 after 10s", "provider": "stripe", "trace_id": "tr_111"},
+        {"timestamp": "2026-02-13T15:54:12Z", "level": "ERROR", "message": "Stripe API returned 503 Service Unavailable for ord_99017", "provider": "stripe", "trace_id": "tr_112"},
+        {"timestamp": "2026-02-13T15:54:30Z", "level": "WARNING", "message": "Stripe status page reports elevated error rates on Charges API", "component": "health-poller"},
+        {"timestamp": "2026-02-13T15:55:34Z", "level": "ERROR", "message": "Stripe API returned 503 for ord_99019 — body: 'Service temporarily unavailable. We are experiencing elevated error rates.'", "provider": "stripe", "trace_id": "tr_113"},
+        {"timestamp": "2026-02-13T15:56:45Z", "level": "WARNING", "message": "Goroutine count elevated: 380 (baseline: 45) — blocked on Stripe responses", "component": "runtime-monitor"},
+        {"timestamp": "2026-02-13T15:57:15Z", "level": "ERROR", "message": "Stripe API returned 503 — probe request failed", "provider": "stripe"}
+      ]
+    },
+    "inventory": {
+      "before_incident": [
+        {"timestamp": "2026-02-13T15:48:13Z", "level": "INFO", "message": "Reserved 5 items for ord_99012 in 12ms", "trace_id": "tr_100"}
+      ],
+      "during_incident": [
+        {"timestamp": "2026-02-13T15:53:23Z", "level": "INFO", "message": "Reserved 3 items for ord_99015 in 14ms (items will be released on payment failure)", "trace_id": "tr_110"},
+        {"timestamp": "2026-02-13T15:54:13Z", "level": "INFO", "message": "Released reserved items for ord_99015 — payment failed", "trace_id": "tr_110"},
+        {"timestamp": "2026-02-13T15:54:40Z", "level": "WARNING", "message": "High release rate: 12 reservations released in last 60s (baseline: 0-1)", "component": "inventory-monitor"},
+        {"timestamp": "2026-02-13T15:56:00Z", "level": "WARNING", "message": "Cache invalidation storm: 45 evictions/s from reservation rollbacks", "component": "cache-monitor"}
+      ]
+    },
+    "notification": {
+      "before_incident": [
+        {"timestamp": "2026-02-13T15:48:14Z", "level": "INFO", "message": "Order confirmation email sent to usr_8801 for ord_99012", "trace_id": "tr_100"}
+      ],
+      "during_incident": [
+        {"timestamp": "2026-02-13T15:53:35Z", "level": "INFO", "message": "Payment failure notification sent to usr_8805 for ord_99015", "trace_id": "tr_110"},
+        {"timestamp": "2026-02-13T15:55:15Z", "level": "WARNING", "message": "Email queue depth: 48 (baseline: 2-5) — failure notifications accumulating", "component": "queue-monitor"},
+        {"timestamp": "2026-02-13T15:56:30Z", "level": "INFO", "message": "SMS fallback triggered for usr_8808 — email queue saturated", "trace_id": "tr_113"}
+      ]
+    }
+  },
+  "traces": {
+    "tr_100": {
+      "trace_id": "tr_100",
+      "total_duration_ms": 320,
+      "spans": [
+        {"service": "frontend", "operation": "GET /checkout", "duration_ms": 320},
+        {"service": "checkout", "operation": "process_checkout", "duration_ms": 310, "parent": "frontend"},
+        {"service": "cart", "operation": "get_cart", "duration_ms": 12, "parent": "checkout"},
+        {"service": "payment", "operation": "charge", "duration_ms": 175, "parent": "checkout", "attributes": {"provider": "stripe", "amount": "$142.50", "stripe_status": "succeeded"}},
+        {"service": "inventory", "operation": "reserve_items", "duration_ms": 12, "parent": "checkout"},
+        {"service": "notification", "operation": "send_confirmation", "duration_ms": 28, "parent": "checkout"}
+      ]
+    },
+    "tr_101": {
+      "trace_id": "tr_101",
+      "total_duration_ms": 305,
+      "spans": [
+        {"service": "frontend", "operation": "GET /checkout", "duration_ms": 305},
+        {"service": "checkout", "operation": "process_checkout", "duration_ms": 298, "parent": "frontend"},
+        {"service": "cart", "operation": "get_cart", "duration_ms": 10, "parent": "checkout"},
+        {"service": "payment", "operation": "charge", "duration_ms": 168, "parent": "checkout", "attributes": {"provider": "stripe", "amount": "$89.00"}},
+        {"service": "inventory", "operation": "reserve_items", "duration_ms": 11, "parent": "checkout"},
+        {"service": "notification", "operation": "send_confirmation", "duration_ms": 25, "parent": "checkout"}
+      ]
+    },
+    "tr_110": {
+      "trace_id": "tr_110",
+      "total_duration_ms": 10500,
+      "spans": [
+        {"service": "frontend", "operation": "GET /checkout", "duration_ms": 10500, "error": true, "attributes": {"http_status": 500}},
+        {"service": "checkout", "operation": "process_checkout", "duration_ms": 10450, "parent": "frontend", "error": true},
+        {"service": "cart", "operation": "get_cart", "duration_ms": 14, "parent": "checkout"},
+        {"service": "payment", "operation": "charge", "duration_ms": 10200, "parent": "checkout", "error": true, "attributes": {"provider": "stripe", "error": "503 Service Unavailable", "retries": 3, "retry_total_ms": 9800}},
+        {"service": "inventory", "operation": "reserve_items", "duration_ms": 14, "parent": "checkout", "attributes": {"status": "reserved_then_released"}},
+        {"service": "notification", "operation": "send_failure_notice", "duration_ms": 45, "parent": "checkout"}
+      ]
+    },
+    "tr_111": {
+      "trace_id": "tr_111",
+      "total_duration_ms": 10200,
+      "spans": [
+        {"service": "frontend", "operation": "GET /checkout", "duration_ms": 10200, "error": true},
+        {"service": "checkout", "operation": "process_checkout", "duration_ms": 10150, "parent": "frontend", "error": true},
+        {"service": "cart", "operation": "get_cart", "duration_ms": 11, "parent": "checkout"},
+        {"service": "payment", "operation": "charge", "duration_ms": 10050, "parent": "checkout", "error": true, "attributes": {"provider": "stripe", "error": "connection_timeout", "timeout_ms": 10000}}
+      ]
+    },
+    "tr_112": {
+      "trace_id": "tr_112",
+      "total_duration_ms": 11200,
+      "spans": [
+        {"service": "frontend", "operation": "GET /checkout", "duration_ms": 11200, "error": true, "attributes": {"http_status": 502}},
+        {"service": "checkout", "operation": "process_checkout", "duration_ms": 11150, "parent": "frontend", "error": true},
+        {"service": "cart", "operation": "get_cart", "duration_ms": 15, "parent": "checkout"},
+        {"service": "payment", "operation": "charge", "duration_ms": 10850, "parent": "checkout", "error": true, "attributes": {"provider": "stripe", "error": "503 Service Unavailable", "retries": 3}},
+        {"service": "inventory", "operation": "reserve_items", "duration_ms": 13, "parent": "checkout", "attributes": {"status": "reserved_then_released"}},
+        {"service": "checkout", "operation": "db_write_failed_order", "duration_ms": 85, "parent": "checkout", "attributes": {"order_status": "payment_failed"}}
+      ]
+    },
+    "tr_113": {
+      "trace_id": "tr_113",
+      "total_duration_ms": 10950,
+      "spans": [
+        {"service": "frontend", "operation": "GET /checkout", "duration_ms": 10950, "error": true},
+        {"service": "checkout", "operation": "process_checkout", "duration_ms": 10900, "parent": "frontend", "error": true},
+        {"service": "cart", "operation": "get_cart", "duration_ms": 12, "parent": "checkout"},
+        {"service": "payment", "operation": "charge", "duration_ms": 10600, "parent": "checkout", "error": true, "attributes": {"provider": "stripe", "error": "503 Service Unavailable", "stripe_body": "We are experiencing elevated error rates"}},
+        {"service": "inventory", "operation": "reserve_items", "duration_ms": 15, "parent": "checkout"},
+        {"service": "notification", "operation": "send_failure_notice", "duration_ms": 120, "parent": "checkout", "attributes": {"channel": "sms_fallback", "email_queue_depth": 48}}
+      ]
+    }
+  },
+  "metrics": {
+    "frontend": {
+      "latency_p95": [
+        {"timestamp": "2026-02-13T15:30:00Z", "value": 310},
+        {"timestamp": "2026-02-13T15:35:00Z", "value": 305},
+        {"timestamp": "2026-02-13T15:40:00Z", "value": 320},
+        {"timestamp": "2026-02-13T15:45:00Z", "value": 312},
+        {"timestamp": "2026-02-13T15:50:00Z", "value": 308},
+        {"timestamp": "2026-02-13T15:55:00Z", "value": 10500},
+        {"timestamp": "2026-02-13T16:00:00Z", "value": 11200},
+        {"timestamp": "2026-02-13T16:05:00Z", "value": 10800},
+        {"timestamp": "2026-02-13T16:10:00Z", "value": 10950},
+        {"timestamp": "2026-02-13T16:15:00Z", "value": 11050},
+        {"timestamp": "2026-02-13T16:20:00Z", "value": 10700}
+      ],
+      "error_rate": [
+        {"timestamp": "2026-02-13T15:30:00Z", "value": 0.15},
+        {"timestamp": "2026-02-13T15:35:00Z", "value": 0.12},
+        {"timestamp": "2026-02-13T15:40:00Z", "value": 0.18},
+        {"timestamp": "2026-02-13T15:45:00Z", "value": 0.14},
+        {"timestamp": "2026-02-13T15:50:00Z", "value": 0.20},
+        {"timestamp": "2026-02-13T15:55:00Z", "value": 18.5},
+        {"timestamp": "2026-02-13T16:00:00Z", "value": 22.3},
+        {"timestamp": "2026-02-13T16:05:00Z", "value": 19.8},
+        {"timestamp": "2026-02-13T16:10:00Z", "value": 21.1},
+        {"timestamp": "2026-02-13T16:15:00Z", "value": 20.5},
+        {"timestamp": "2026-02-13T16:20:00Z", "value": 19.2}
+      ]
+    },
+    "checkout": {
+      "error_rate": [
+        {"timestamp": "2026-02-13T15:30:00Z", "value": 0.12},
+        {"timestamp": "2026-02-13T15:35:00Z", "value": 0.10},
+        {"timestamp": "2026-02-13T15:40:00Z", "value": 0.15},
+        {"timestamp": "2026-02-13T15:45:00Z", "value": 0.12},
+        {"timestamp": "2026-02-13T15:50:00Z", "value": 0.18},
+        {"timestamp": "2026-02-13T15:55:00Z", "value": 22.5},
+        {"timestamp": "2026-02-13T16:00:00Z", "value": 28.8},
+        {"timestamp": "2026-02-13T16:05:00Z", "value": 25.2},
+        {"timestamp": "2026-02-13T16:10:00Z", "value": 26.8},
+        {"timestamp": "2026-02-13T16:15:00Z", "value": 24.5},
+        {"timestamp": "2026-02-13T16:20:00Z", "value": 23.0}
+      ],
+      "latency_p95": [
+        {"timestamp": "2026-02-13T15:30:00Z", "value": 305},
+        {"timestamp": "2026-02-13T15:35:00Z", "value": 298},
+        {"timestamp": "2026-02-13T15:40:00Z", "value": 310},
+        {"timestamp": "2026-02-13T15:45:00Z", "value": 302},
+        {"timestamp": "2026-02-13T15:50:00Z", "value": 305},
+        {"timestamp": "2026-02-13T15:55:00Z", "value": 10200},
+        {"timestamp": "2026-02-13T16:00:00Z", "value": 10800},
+        {"timestamp": "2026-02-13T16:05:00Z", "value": 10500},
+        {"timestamp": "2026-02-13T16:10:00Z", "value": 10650},
+        {"timestamp": "2026-02-13T16:15:00Z", "value": 10750},
+        {"timestamp": "2026-02-13T16:20:00Z", "value": 10400}
+      ],
+      "request_rate": [
+        {"timestamp": "2026-02-13T15:30:00Z", "value": 435},
+        {"timestamp": "2026-02-13T15:35:00Z", "value": 428},
+        {"timestamp": "2026-02-13T15:40:00Z", "value": 420},
+        {"timestamp": "2026-02-13T15:45:00Z", "value": 435},
+        {"timestamp": "2026-02-13T15:50:00Z", "value": 445},
+        {"timestamp": "2026-02-13T15:55:00Z", "value": 410},
+        {"timestamp": "2026-02-13T16:00:00Z", "value": 380},
+        {"timestamp": "2026-02-13T16:05:00Z", "value": 350},
+        {"timestamp": "2026-02-13T16:10:00Z", "value": 340},
+        {"timestamp": "2026-02-13T16:15:00Z", "value": 335},
+        {"timestamp": "2026-02-13T16:20:00Z", "value": 325}
+      ],
+      "external_api_latency": [
+        {"timestamp": "2026-02-13T15:30:00Z", "value": 178, "provider": "stripe"},
+        {"timestamp": "2026-02-13T15:35:00Z", "value": 172, "provider": "stripe"},
+        {"timestamp": "2026-02-13T15:40:00Z", "value": 180, "provider": "stripe"},
+        {"timestamp": "2026-02-13T15:45:00Z", "value": 175, "provider": "stripe"},
+        {"timestamp": "2026-02-13T15:50:00Z", "value": 182, "provider": "stripe"},
+        {"timestamp": "2026-02-13T15:55:00Z", "value": 9850, "provider": "stripe"},
+        {"timestamp": "2026-02-13T16:00:00Z", "value": 10200, "provider": "stripe"},
+        {"timestamp": "2026-02-13T16:05:00Z", "value": 9950, "provider": "stripe"},
+        {"timestamp": "2026-02-13T16:10:00Z", "value": 10100, "provider": "stripe"},
+        {"timestamp": "2026-02-13T16:15:00Z", "value": 10150, "provider": "stripe"},
+        {"timestamp": "2026-02-13T16:20:00Z", "value": 9900, "provider": "stripe"}
+      ]
+    },
+    "payment": {
+      "latency_p95": [
+        {"timestamp": "2026-02-13T15:30:00Z", "value": 175},
+        {"timestamp": "2026-02-13T15:35:00Z", "value": 168},
+        {"timestamp": "2026-02-13T15:40:00Z", "value": 178},
+        {"timestamp": "2026-02-13T15:45:00Z", "value": 172},
+        {"timestamp": "2026-02-13T15:50:00Z", "value": 180},
+        {"timestamp": "2026-02-13T15:55:00Z", "value": 10200},
+        {"timestamp": "2026-02-13T16:00:00Z", "value": 10800},
+        {"timestamp": "2026-02-13T16:05:00Z", "value": 10500},
+        {"timestamp": "2026-02-13T16:10:00Z", "value": 10650},
+        {"timestamp": "2026-02-13T16:15:00Z", "value": 10500},
+        {"timestamp": "2026-02-13T16:20:00Z", "value": 10300}
+      ],
+      "error_rate": [
+        {"timestamp": "2026-02-13T15:30:00Z", "value": 0.05},
+        {"timestamp": "2026-02-13T15:35:00Z", "value": 0.04},
+        {"timestamp": "2026-02-13T15:40:00Z", "value": 0.06},
+        {"timestamp": "2026-02-13T15:45:00Z", "value": 0.04},
+        {"timestamp": "2026-02-13T15:50:00Z", "value": 0.05},
+        {"timestamp": "2026-02-13T15:55:00Z", "value": 82.5},
+        {"timestamp": "2026-02-13T16:00:00Z", "value": 88.2},
+        {"timestamp": "2026-02-13T16:05:00Z", "value": 85.8},
+        {"timestamp": "2026-02-13T16:10:00Z", "value": 86.5},
+        {"timestamp": "2026-02-13T16:15:00Z", "value": 84.2},
+        {"timestamp": "2026-02-13T16:20:00Z", "value": 82.8}
+      ]
+    },
+    "inventory": {
+      "latency_p95": [
+        {"timestamp": "2026-02-13T15:30:00Z", "value": 12},
+        {"timestamp": "2026-02-13T15:40:00Z", "value": 14},
+        {"timestamp": "2026-02-13T15:50:00Z", "value": 13},
+        {"timestamp": "2026-02-13T15:55:00Z", "value": 15},
+        {"timestamp": "2026-02-13T16:00:00Z", "value": 18},
+        {"timestamp": "2026-02-13T16:05:00Z", "value": 22},
+        {"timestamp": "2026-02-13T16:10:00Z", "value": 25},
+        {"timestamp": "2026-02-13T16:15:00Z", "value": 28},
+        {"timestamp": "2026-02-13T16:20:00Z", "value": 32}
+      ],
+      "cache_hit_rate": [
+        {"timestamp": "2026-02-13T15:30:00Z", "value": 95.2},
+        {"timestamp": "2026-02-13T15:40:00Z", "value": 94.8},
+        {"timestamp": "2026-02-13T15:50:00Z", "value": 95.0},
+        {"timestamp": "2026-02-13T15:55:00Z", "value": 88.5},
+        {"timestamp": "2026-02-13T16:00:00Z", "value": 72.2},
+        {"timestamp": "2026-02-13T16:05:00Z", "value": 65.8},
+        {"timestamp": "2026-02-13T16:10:00Z", "value": 62.5},
+        {"timestamp": "2026-02-13T16:15:00Z", "value": 58.2},
+        {"timestamp": "2026-02-13T16:20:00Z", "value": 55.0}
+      ]
+    }
+  },
+  "runbook_matches": {
+    "external_api_failures": "payment_service",
+    "third_party_timeouts": "payment_service",
+    "checkout_failures": "checkout_service"
+  }
+}
